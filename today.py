@@ -5,17 +5,19 @@ import hashlib
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-CONFIG_PATH = Path('profile.json')
-ASCII_PATH = Path('ascii_art.txt')
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / 'profile.json'
+ASCII_PATH = BASE_DIR / 'ascii_art.txt'
 SCRIPT_PATH = Path(__file__).resolve()
-README_PATH = Path('README.md')
-SNAPSHOT_PATH = Path('cache/stats_snapshot.json')
+README_PATH = BASE_DIR / 'README.md'
+SNAPSHOT_PATH = BASE_DIR / 'cache' / 'stats_snapshot.json'
 MIN_LINE_WIDTH = 54
 CACHE_COMMENT_LINES = 4
 QUERY_COUNT = {
@@ -71,8 +73,8 @@ def query_count(func_id):
     QUERY_COUNT[func_id] += 1
 
 
-def graphql_post(func_name, query, variables, raise_on_error=True):
-    """Send a GitHub GraphQL request using Python stdlib urllib (zero dependencies)."""
+def graphql_post(func_name, query, variables, raise_on_error=True, retries=2):
+    """Send a GitHub GraphQL request using Python stdlib urllib with transient 5xx retry."""
     body = json.dumps({'query': query, 'variables': variables}).encode('utf-8')
     req = urllib.request.Request(
         'https://api.github.com/graphql',
@@ -84,20 +86,30 @@ def graphql_post(func_name, query, variables, raise_on_error=True):
         },
         method='POST',
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            status = resp.status
-            raw = resp.read().decode('utf-8')
-    except urllib.error.HTTPError as err:
-        status = err.code
-        raw = err.read().decode('utf-8', errors='replace')
-        if not raise_on_error:
-            return status, raw
-        raise RuntimeError(f"{func_name} failed with HTTP {status}") from err
-    except urllib.error.URLError as err:
-        if not raise_on_error:
-            return 0, str(err.reason)
-        raise RuntimeError(f"{func_name} network error: {err.reason}") from err
+    status = 0
+    raw = ''
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                status = resp.status
+                raw = resp.read().decode('utf-8')
+            break
+        except urllib.error.HTTPError as err:
+            status = err.code
+            raw = err.read().decode('utf-8', errors='replace')
+            if status in (502, 503, 504) and attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if not raise_on_error:
+                return status, raw
+            raise RuntimeError(f"{func_name} failed with HTTP {status}") from err
+        except urllib.error.URLError as err:
+            if attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if not raise_on_error:
+                return 0, str(err.reason)
+            raise RuntimeError(f"{func_name} network error: {err.reason}") from err
 
     try:
         payload = json.loads(raw)
@@ -174,22 +186,23 @@ def fetch_remote_fingerprint():
     while True:
         query_count('fingerprint_query')
         payload = simple_request('fingerprint_query', query, {'login': USER_NAME, 'cursor': cursor})
-        repos = payload['data']['user']['repositories']
-        for edge in repos['edges']:
-            n = edge['node']
-            branch_ref = n.get('defaultBranchRef')
-            commit_total = branch_ref['target']['history']['totalCount'] if branch_ref else 0
+        repos = (payload.get('data') or {}).get('user', {}).get('repositories') or {}
+        for edge in repos.get('edges') or []:
+            n = (edge or {}).get('node')
+            if not n:
+                continue
+            commit_total = (((n.get('defaultBranchRef') or {}).get('target') or {}).get('history') or {}).get('totalCount', 0)
             rows.append((
                 n['nameWithOwner'],
-                bool(n['isPrivate']),
-                bool(n['isFork']),
+                bool(n.get('isPrivate')),
+                bool(n.get('isFork')),
                 int(n.get('stargazerCount', 0)),
                 int(commit_total),
                 n.get('pushedAt') or '',
                 n.get('updatedAt') or '',
                 n.get('description') or '',
             ))
-        if not repos['pageInfo']['hasNextPage']:
+        if not (repos.get('pageInfo') or {}).get('hasNextPage'):
             break
         cursor = repos['pageInfo']['endCursor']
 
@@ -262,15 +275,16 @@ def fetch_user_and_repos():
     while True:
         query_count('user_repos_query')
         payload = simple_request('user_repos_query', query, {'login': USER_NAME, 'cursor': cursor})
-        user = payload['data']['user']
+        user = (payload.get('data') or {}).get('user') or {}
         if owner_id is None:
             owner_id = {'id': user['id']}
             created_at = user['createdAt']
-        repos = user['repositories']
-        for edge in repos['edges']:
-            node = edge['node']
-            nodes_by_name[node['nameWithOwner'].lower()] = node
-        if not repos['pageInfo']['hasNextPage']:
+        repos = user.get('repositories') or {}
+        for edge in repos.get('edges') or []:
+            node = (edge or {}).get('node')
+            if node and node.get('nameWithOwner'):
+                nodes_by_name[node['nameWithOwner'].lower()] = node
+        if not (repos.get('pageInfo') or {}).get('hasNextPage'):
             break
         cursor = repos['pageInfo']['endCursor']
 
@@ -325,25 +339,32 @@ def fetch_repo_loc(owner, repo_name, cache_entries, cache_comment):
                 raise RuntimeError('GitHub secondary rate limit hit while fetching commit history.')
             raise RuntimeError(f"commit_history_query failed with HTTP {status}")
 
-        branch_ref = payload['data']['repository']['defaultBranchRef']
-        if branch_ref is None:
+        repo_obj = (payload.get('data') or {}).get('repository')
+        if repo_obj is None:
             return 0, 0, 0
-        history = branch_ref['target']['history']
-        for edge in history['edges']:
-            node = edge['node']
-            if node['author'] and node['author']['user'] == OWNER_ID:
+        history = ((repo_obj.get('defaultBranchRef') or {}).get('target') or {}).get('history')
+        if not history:
+            return 0, 0, 0
+        edges = history.get('edges') or []
+        for edge in edges:
+            node = (edge or {}).get('node')
+            if not node:
+                continue
+            author = node.get('author')
+            if author and author.get('user') == OWNER_ID:
                 my_commits += 1
-                addition_total += node['additions']
-                deletion_total += node['deletions']
+                addition_total += int(node.get('additions', 0))
+                deletion_total += int(node.get('deletions', 0))
 
-        if not history['edges'] or not history['pageInfo']['hasNextPage']:
+        if not edges or not (history.get('pageInfo') or {}).get('hasNextPage'):
             return addition_total, deletion_total, my_commits
         cursor = history['pageInfo']['endCursor']
 
 
 def cache_path():
-    os.makedirs('cache', exist_ok=True)
-    return Path('cache') / (hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest() + '.txt')
+    cache_dir = BASE_DIR / 'cache'
+    os.makedirs(cache_dir, exist_ok=True)
+    return cache_dir / (hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest() + '.txt')
 
 
 def read_cache_file(comment_size=CACHE_COMMENT_LINES):
@@ -391,11 +412,12 @@ def cache_builder(nodes, comment_size=CACHE_COMMENT_LINES, force_cache=False):
         repo_name_with_owner = node['nameWithOwner']
         repo_hash = hashlib.sha256(repo_name_with_owner.encode('utf-8')).hexdigest()
         branch_ref = node.get('defaultBranchRef')
-        if branch_ref is None:
+        history_meta = ((branch_ref or {}).get('target') or {}).get('history')
+        if not history_meta:
             active_entries[repo_hash] = (0, 0, 0, 0)
             continue
 
-        total_commits = int(branch_ref['target']['history']['totalCount'])
+        total_commits = int(history_meta.get('totalCount', 0))
         cached = prev_entries.get(repo_hash)
         if cached is not None and cached[0] == total_commits:
             active_entries[repo_hash] = cached
@@ -531,7 +553,7 @@ def load_snapshot(config):
 
 
 def save_snapshot(snapshot):
-    os.makedirs('cache', exist_ok=True)
+    os.makedirs(SNAPSHOT_PATH.parent, exist_ok=True)
     SNAPSHOT_PATH.write_text(json.dumps(snapshot, indent=2) + '\n', encoding='utf-8', newline='\n')
 
 
@@ -576,7 +598,14 @@ def resolve_rows(rows, age_str, latest_repo_str=''):
     return resolved
 
 
-def compute_line_width(left_title, left_rows, right_title, right_rows, stats_title, stats):
+def format_lang_pct(percent):
+    val = float(percent)
+    if 0 < val < 0.5:
+        return '<1%'
+    return f"{val:.0f}%"
+
+
+def compute_line_width(left_title, left_rows, right_title, right_rows, stats_title, stats, languages=None):
     needed = MIN_LINE_WIDTH
     for title in (left_title, right_title, stats_title):
         needed = max(needed, len(title) + 8)
@@ -595,6 +624,11 @@ def compute_line_width(left_title, left_rows, right_title, right_rows, stats_tit
     needed = max(needed, 33 + max(3, 6 - len(repo_str)) + len(repo_str) + len(contrib_str) + 4 + len(star_str))
     needed = max(needed, len('. Commits:') + 4 + len(commit_str))
     needed = max(needed, 27 + 4 + len(loc_str) + len(add_str) + len(del_str))
+
+    if languages:
+        item_widths = [14.0 + len(f"{lang['name']} {format_lang_pct(lang['percent'])}") * 7.6 for lang in languages]
+        legend_px = sum(item_widths) + 12.0 * max(0, len(languages) - 1)
+        needed = max(needed, int((legend_px + 8.99) // 9.0))
     return needed
 
 
@@ -632,25 +666,26 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     left_rows = resolve_rows(config['left_section']['rows'], age_str, latest_repo_str)
     right_rows = resolve_rows(config['right_section']['rows'], age_str, latest_repo_str)
 
-    line_width = compute_line_width(left_title, left_rows, right_title, right_rows, stats_title, snapshot)
+    languages = snapshot.get('languages', []) if stats_cfg.get('show_languages', True) else []
+    line_width = compute_line_width(left_title, left_rows, right_title, right_rows, stats_title, snapshot, languages)
 
     col_px = int(round(line_width * 9.0))
     margin_x = 34
     gutter_x = 56
-    svg_width = max(1100, margin_x * 2 + col_px * 2 + gutter_x)
+    ascii_cols = max((len(line) for line in ascii_lines), default=0)
+    min_ascii_width = int(round(ascii_cols * 5.95)) + 40
+    svg_width = max(1100, margin_x * 2 + col_px * 2 + gutter_x, min_ascii_width)
     lx = margin_x
     rx = svg_width - margin_x - col_px
 
     titlebar_h = 34
     ascii_top = titlebar_h + 22
     ascii_lh = 11
-    ascii_cols = max((len(line) for line in ascii_lines), default=0)
     ascii_x = max(20, int(round((svg_width - ascii_cols * 5.95) / 2)))
     divider_y = ascii_top + len(ascii_lines) * ascii_lh + 4
     body_top_y = divider_y + 26
     row_lh = 22
 
-    languages = snapshot.get('languages', []) if stats_cfg.get('show_languages', True) else []
     lang_block_h = 46 if languages else 0
 
     left_end_y = body_top_y + len(left_rows) * row_lh
@@ -793,12 +828,12 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
 
         legend_y = bar_y + 25
         legend_items = []
-        item_widths = [14.0 + len(f"{lang['name']} {float(lang['percent']):.0f}%") * 7.6 for lang in languages]
+        item_widths = [14.0 + len(f"{lang['name']} {format_lang_pct(lang['percent'])}") * 7.6 for lang in languages]
         total_item_w = sum(item_widths)
         gap = max(12.0, (bar_w - total_item_w) / max(1, len(languages) - 1)) if len(languages) > 1 else 0.0
         ix = float(bar_x)
         for lang, iw in zip(languages, item_widths):
-            pct_text = f"{float(lang['percent']):.0f}%"
+            pct_text = format_lang_pct(lang['percent'])
             legend_items.append(
                 f'<circle cx="{ix + 4:.1f}" cy="{legend_y - 4}" r="3.5" fill="{escape(lang["color"])}"/>'
                 f'<text x="{ix + 12:.1f}" y="{legend_y}" class="legend">{escape(lang["name"])} <tspan class="muted">{pct_text}</tspan></text>'
@@ -1037,8 +1072,8 @@ def main():
             and prev_snapshot.get('synced_at') == today_utc
             and prev_snapshot.get('config_hash') == config_hash
             and prev_snapshot.get('remote_fingerprint') == remote_fingerprint
-            and Path('dark_mode.svg').exists()
-            and Path('light_mode.svg').exists()
+            and (BASE_DIR / 'dark_mode.svg').exists()
+            and (BASE_DIR / 'light_mode.svg').exists()
             and README_PATH.exists()
         ):
             print(f"No updates detected ({sum(QUERY_COUNT.values())} GraphQL call) — skipping rebuild.")
@@ -1092,10 +1127,10 @@ def main():
         save_snapshot(snapshot)
         mode_note = f"live GitHub GraphQL ({sum(QUERY_COUNT.values())} API calls)"
 
-    Path('dark_mode.svg').write_text(
+    (BASE_DIR / 'dark_mode.svg').write_text(
         render_svg(config, ascii_lines, 'dark', age_str, snapshot), encoding='utf-8', newline='\n'
     )
-    Path('light_mode.svg').write_text(
+    (BASE_DIR / 'light_mode.svg').write_text(
         render_svg(config, ascii_lines, 'light', age_str, snapshot), encoding='utf-8', newline='\n'
     )
     README_PATH.write_text(render_readme(config, snapshot), encoding='utf-8', newline='\n')
