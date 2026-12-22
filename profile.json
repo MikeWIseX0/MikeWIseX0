@@ -1,0 +1,89 @@
+{
+  "username": "MikeWIseX0",
+  "window_title": "mikewise@github: ~/profile",
+  "ascii_window_accent": true,
+  "left_section": {
+    "title": "mikewise@github",
+    "rows": [
+      { "key": "OS", "value": "Windows 11, Linux (Debian)" },
+      { "key": "Uptime", "value": "AUTO" },
+      { "key": "Host", "value": "Iraq" },
+      { "key": "Role", "value": "AI-Assisted Builder (Vibecoding)" },
+      { "key": "IDE", "value": "Antigravity, Codex, AgentsRoom" },
+      { "key": "Stack.Backend", "value": "Python, Rust" },
+      { "key": "Stack.Frontend", "value": "Vite, React, Tailwind CSS" },
+      { "key": "Languages.Real", "value": "Arabic, English" },
+      { "key": "Philosophy", "value": "100% honest vibecoded systems & apps" }
+    ]
+  },
+  "right_section": {
+    "title": "- Focus & Projects",
+    "rows": [
+      { "key": "Systems", "value": "Automation, Self-Hosting, Cybersecurity" },
+      { "key": "Mindset", "value": "Efficiency, Optimization, Boredom Builds" }
+    ]
+  },
+  "repo_watcher": {
+    "auto_discover_public": true,
+    "show_readme_links": true,
+    "watched_repos": [
+      {
+        "repo": "reddautomate",
+        "display_name": "reddautomate",
+        "fallback_summary": "Python streak automation",
+        "public_default": true
+      },
+      {
+        "repo": "WispPDF-",
+        "display_name": "WispPDF",
+        "fallback_summary": "Pure Rust PDF compressor",
+        "public_default": false
+      }
+    ]
+  },
+  "stats_section": {
+    "title": "- GitHub Stats",
+    "account_created": "2022-11-12",
+    "exclude_forks": true,
+    "show_languages": true,
+    "max_languages": 4,
+    "fallback_languages": [
+      { "name": "Python", "percent": 58.0, "color": "#3572A5" },
+      { "name": "Rust", "percent": 22.0, "color": "#dea584" },
+      { "name": "TypeScript", "percent": 12.0, "color": "#3178c6" },
+      { "name": "C#", "percent": 8.0, "color": "#178600" }
+    ],
+    "show_synced_footer": true,
+    "show_color_palette": true
+  },
+  "themes": {
+    "dark": {
+      "bg": "#161b22",
+      "titlebar_bg": "#0d1117",
+      "fg": "#c9d1d9",
+      "muted": "#8b949e",
+      "accent": "#79c0ff",
+      "key": "#ffa657",
+      "value": "#a5d6ff",
+      "add": "#3fb950",
+      "del": "#f85149",
+      "dots": "#616e7f",
+      "divider": "#30363d",
+      "palette": ["#21262d", "#f85149", "#3fb950", "#d29922", "#58a6ff", "#bc8cff", "#39c5cf", "#c9d1d9"]
+    },
+    "light": {
+      "bg": "#f6f8fa",
+      "titlebar_bg": "#eaeef2",
+      "fg": "#24292f",
+      "muted": "#57606a",
+      "accent": "#0969da",
+      "key": "#953800",
+      "value": "#0a3069",
+      "add": "#1a7f37",
+      "del": "#cf222e",
+      "dots": "#c2cfde",
+      "divider": "#d0d7de",
+      "palette": ["#24292f", "#cf222e", "#1a7f37", "#9a6700", "#0969da", "#8250df", "#1b7c83", "#6e7781"]
+    }
+  }
+}

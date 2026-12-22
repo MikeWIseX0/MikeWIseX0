@@ -1,0 +1,854 @@
+import argparse
+import calendar
+import datetime
+import hashlib
+import json
+import os
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+CONFIG_PATH = Path('profile.json')
+ASCII_PATH = Path('ascii_art.txt')
+README_PATH = Path('README.md')
+SNAPSHOT_PATH = Path('cache/stats_snapshot.json')
+MIN_LINE_WIDTH = 54
+QUERY_COUNT = {
+    'user_getter': 0,
+    'owner_repos_query': 0,
+    'contrib_repos_query': 0,
+    'recursive_loc': 0,
+}
+HEADERS = {}
+USER_NAME = 'MikeWIseX0'
+OWNER_ID = None
+
+# Exact border spans of the retro OS window frame inside the 164x25 ASCII art
+WINDOW_ACCENT_SPANS = {
+    2: [(60, 112)],
+    3: [(60, 112)],
+    4: [(110, 112)],
+    5: [(110, 112)],
+    6: [(110, 112)],
+    7: [(110, 112)],
+    8: [(110, 112)],
+    9: [(110, 112)],
+    10: [(110, 112)],
+    17: [(60, 103)],
+    18: [(60, 103)],
+}
+
+
+def format_plural(unit):
+    return 's' if unit != 1 else ''
+
+
+def elapsed_ymd(start_date, today=None):
+    """Return exact 'X years, Y months, Z days' elapsed since start_date."""
+    if today is None:
+        today = datetime.date.today()
+    years = today.year - start_date.year
+    months = today.month - start_date.month
+    days = today.day - start_date.day
+    if days < 0:
+        months -= 1
+        prev_month = today.month - 1 or 12
+        prev_year = today.year if today.month > 1 else today.year - 1
+        days += calendar.monthrange(prev_year, prev_month)[1]
+    if months < 0:
+        years -= 1
+        months += 12
+    return '{} {}, {} {}, {} {}'.format(
+        years, 'year' + format_plural(years),
+        months, 'month' + format_plural(months),
+        days, 'day' + format_plural(days),
+    )
+
+
+def query_count(func_id):
+    QUERY_COUNT[func_id] += 1
+
+
+def simple_request(func_name, query, variables):
+    import requests
+    response = requests.post(
+        'https://api.github.com/graphql',
+        json={'query': query, 'variables': variables},
+        headers=HEADERS,
+        timeout=30,
+    )
+    if response.status_code == 200:
+        payload = response.json()
+        if 'errors' in payload:
+            raise RuntimeError(f"{func_name} GraphQL errors: {payload['errors']}")
+        return response
+    raise RuntimeError(f"{func_name} failed with {response.status_code}: {response.text}")
+
+
+def user_getter(username):
+    query_count('user_getter')
+    query = '''
+    query($login: String!) {
+        user(login: $login) {
+            id
+            createdAt
+        }
+    }'''
+    response = simple_request(user_getter.__name__, query, {'login': username})
+    user = response.json()['data']['user']
+    return {'id': user['id']}, user['createdAt']
+
+
+def fetch_repos_metadata(owner_affiliation, query_key, cursor=None, nodes=None):
+    """Fetch repository metadata, languages, and commit totals via GraphQL."""
+    if nodes is None:
+        nodes = []
+    query_count(query_key)
+    query = '''
+    query ($owner_affiliation: [RepositoryAffiliation], $login: String!, $cursor: String) {
+        user(login: $login) {
+            repositories(first: 60, after: $cursor, ownerAffiliations: $owner_affiliation) {
+                edges {
+                    node {
+                        ... on Repository {
+                            name
+                            nameWithOwner
+                            url
+                            description
+                            isFork
+                            isPrivate
+                            stargazerCount
+                            primaryLanguage {
+                                name
+                            }
+                            languages(first: 10, orderBy: {field: SIZE, direction: DESC}) {
+                                edges {
+                                    size
+                                    node {
+                                        name
+                                        color
+                                    }
+                                }
+                            }
+                            defaultBranchRef {
+                                target {
+                                    ... on Commit {
+                                        history {
+                                            totalCount
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pageInfo {
+                    endCursor
+                    hasNextPage
+                }
+            }
+        }
+    }'''
+    variables = {'owner_affiliation': owner_affiliation, 'login': USER_NAME, 'cursor': cursor}
+    response = simple_request(query_key, query, variables)
+    repos = response.json()['data']['user']['repositories']
+    nodes = nodes + [edge['node'] for edge in repos['edges']]
+    if repos['pageInfo']['hasNextPage']:
+        return fetch_repos_metadata(owner_affiliation, query_key, repos['pageInfo']['endCursor'], nodes)
+    return nodes
+
+
+def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, deletion_total=0, my_commits=0, cursor=None):
+    import requests
+    query_count('recursive_loc')
+    query = '''
+    query ($repo_name: String!, $owner: String!, $cursor: String) {
+        repository(name: $repo_name, owner: $owner) {
+            defaultBranchRef {
+                target {
+                    ... on Commit {
+                        history(first: 100, after: $cursor) {
+                            edges {
+                                node {
+                                    author {
+                                        user {
+                                            id
+                                        }
+                                    }
+                                    deletions
+                                    additions
+                                }
+                            }
+                            pageInfo {
+                                endCursor
+                                hasNextPage
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }'''
+    variables = {'repo_name': repo_name, 'owner': owner, 'cursor': cursor}
+    response = requests.post(
+        'https://api.github.com/graphql',
+        json={'query': query, 'variables': variables},
+        headers=HEADERS,
+        timeout=30,
+    )
+    if response.status_code == 200:
+        branch_ref = response.json()['data']['repository']['defaultBranchRef']
+        if branch_ref is None:
+            return 0, 0, 0
+        return loc_counter_one_repo(
+            owner,
+            repo_name,
+            data,
+            cache_comment,
+            branch_ref['target']['history'],
+            addition_total,
+            deletion_total,
+            my_commits,
+        )
+    force_close_file(data, cache_comment)
+    if response.status_code == 403:
+        raise RuntimeError('GitHub secondary rate limit hit while fetching commit history.')
+    raise RuntimeError(f"recursive_loc failed with {response.status_code}: {response.text}")
+
+
+def loc_counter_one_repo(owner, repo_name, data, cache_comment, history, addition_total, deletion_total, my_commits):
+    for edge in history['edges']:
+        node = edge['node']
+        if node['author'] and node['author']['user'] == OWNER_ID:
+            my_commits += 1
+            addition_total += node['additions']
+            deletion_total += node['deletions']
+
+    if not history['edges'] or not history['pageInfo']['hasNextPage']:
+        return addition_total, deletion_total, my_commits
+    return recursive_loc(
+        owner,
+        repo_name,
+        data,
+        cache_comment,
+        addition_total,
+        deletion_total,
+        my_commits,
+        history['pageInfo']['endCursor'],
+    )
+
+
+def cache_path():
+    os.makedirs('cache', exist_ok=True)
+    return os.path.join('cache', hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest() + '.txt')
+
+
+def cache_builder(nodes, comment_size=4, force_cache=False):
+    filename = cache_path()
+    try:
+        with open(filename, 'r', encoding='utf-8') as f:
+            data = f.readlines()
+    except FileNotFoundError:
+        data = ['Cache line\n' for _ in range(comment_size)]
+        with open(filename, 'w', encoding='utf-8') as f:
+            f.writelines(data)
+
+    if len(data) - comment_size != len(nodes) or force_cache:
+        flush_cache(nodes, filename, comment_size)
+        with open(filename, 'r', encoding='utf-8') as f:
+            data = f.readlines()
+
+    cache_comment = data[:comment_size]
+    data = data[comment_size:]
+    for index, node in enumerate(nodes):
+        repo_name_with_owner = node['nameWithOwner']
+        repo_hash = hashlib.sha256(repo_name_with_owner.encode('utf-8')).hexdigest()
+        existing_hash, commit_count, *_ = data[index].split()
+        if existing_hash != repo_hash:
+            continue
+        branch_ref = node['defaultBranchRef']
+        if branch_ref is None:
+            data[index] = f"{repo_hash} 0 0 0 0\n"
+            continue
+        total_commits = branch_ref['target']['history']['totalCount']
+        if int(commit_count) != total_commits:
+            owner, repo_name = repo_name_with_owner.split('/')
+            adds, dels, my_commits = recursive_loc(owner, repo_name, data, cache_comment)
+            data[index] = f"{repo_hash} {total_commits} {my_commits} {adds} {dels}\n"
+
+    with open(filename, 'w', encoding='utf-8') as f:
+        f.writelines(cache_comment)
+        f.writelines(data)
+
+    commits = sum(int(line.split()[2]) for line in data)
+    loc_add = sum(int(line.split()[3]) for line in data)
+    loc_del = sum(int(line.split()[4]) for line in data)
+    return commits, loc_add, loc_del, loc_add - loc_del
+
+
+def flush_cache(nodes, filename, comment_size):
+    with open(filename, 'r', encoding='utf-8') as f:
+        header = f.readlines()[:comment_size] if comment_size > 0 else []
+    with open(filename, 'w', encoding='utf-8') as f:
+        f.writelines(header)
+        for node in nodes:
+            repo_hash = hashlib.sha256(node['nameWithOwner'].encode('utf-8')).hexdigest()
+            f.write(f"{repo_hash} 0 0 0 0\n")
+
+
+def force_close_file(data, cache_comment):
+    with open(cache_path(), 'w', encoding='utf-8') as f:
+        f.writelines(cache_comment)
+        f.writelines(data)
+
+
+def aggregate_languages(nodes, max_languages=4):
+    """Aggregate language byte totals across repos without storing repo names."""
+    totals = {}
+    colors = {}
+    for node in nodes:
+        for edge in node.get('languages', {}).get('edges', []):
+            lang = edge['node']['name']
+            size = edge['size']
+            totals[lang] = totals.get(lang, 0) + size
+            if edge['node'].get('color'):
+                colors[lang] = edge['node']['color']
+    grand_total = sum(totals.values())
+    if grand_total <= 0:
+        return []
+    ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)[:max_languages]
+    top_sum = sum(size for _, size in ranked)
+    result = []
+    for name, size in ranked:
+        result.append({
+            'name': name,
+            'percent': round(size / top_sum * 100.0, 1),
+            'color': colors.get(name, '#8b949e'),
+        })
+    return result
+
+
+def build_watched_status(config, owner_nodes):
+    """Resolve live status for watched_repos and optional auto-discovered public repos."""
+    watcher_cfg = config.get('repo_watcher', {})
+    by_name = {node['name'].lower(): node for node in owner_nodes}
+    profile_repo_lower = USER_NAME.lower()
+
+    entries = []
+    seen = set()
+    for item in watcher_cfg.get('watched_repos', []):
+        repo_key = item['repo'].lower()
+        seen.add(repo_key)
+        display_name = item.get('display_name') or item['repo']
+        fallback_summary = item.get('fallback_summary', '')
+        node = by_name.get(repo_key)
+        if node is None:
+            is_public = bool(item.get('public_default', False))
+            entries.append({
+                'display_name': display_name,
+                'summary': fallback_summary,
+                'is_public': is_public,
+                'url': f"https://github.com/{USER_NAME}/{item['repo']}" if is_public else None,
+                'stars': 0,
+            })
+        elif node['isPrivate']:
+            # Privacy-safe: never store private repo URL or private description
+            entries.append({
+                'display_name': display_name,
+                'summary': fallback_summary,
+                'is_public': False,
+                'url': None,
+                'stars': 0,
+            })
+        else:
+            entries.append({
+                'display_name': display_name,
+                'summary': fallback_summary or (node.get('description') or ''),
+                'is_public': True,
+                'url': node['url'],
+                'stars': node.get('stargazerCount', 0),
+            })
+
+    if watcher_cfg.get('auto_discover_public', False):
+        public_originals = [
+            n for n in owner_nodes
+            if not n['isPrivate']
+            and not n['isFork']
+            and n['name'].lower() not in seen
+            and n['name'].lower() != profile_repo_lower
+        ]
+        public_originals.sort(key=lambda n: n.get('stargazerCount', 0), reverse=True)
+        for node in public_originals:
+            lang = (node.get('primaryLanguage') or {}).get('name')
+            desc = (node.get('description') or '').strip()
+            summary = desc[:34] + ('...' if len(desc) > 37 else '') if desc else (f"{lang} project" if lang else 'Public repository')
+            entries.append({
+                'display_name': node['name'],
+                'summary': summary,
+                'is_public': True,
+                'url': node['url'],
+                'stars': node.get('stargazerCount', 0),
+                'discovered': True,
+            })
+    return entries
+
+
+def default_snapshot(config):
+    stats_cfg = config['stats_section']
+    watched = []
+    for item in config.get('repo_watcher', {}).get('watched_repos', []):
+        is_pub = bool(item.get('public_default', False))
+        watched.append({
+            'display_name': item.get('display_name') or item['repo'],
+            'summary': item.get('fallback_summary', ''),
+            'is_public': is_pub,
+            'url': f"https://github.com/{USER_NAME}/{item['repo']}" if is_pub else None,
+            'stars': 1 if item['repo'].lower() == 'reddautomate' else 0,
+        })
+    return {
+        'repos': 2 if stats_cfg.get('exclude_forks', True) else 7,
+        'contrib': 7,
+        'stars': 1,
+        'commits': 0,
+        'loc_add': 0,
+        'loc_del': 0,
+        'loc_total': 0,
+        'languages': stats_cfg.get('fallback_languages', []),
+        'watched_repos': watched,
+        'synced_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d'),
+    }
+
+
+def load_snapshot(config):
+    defaults = default_snapshot(config)
+    if not SNAPSHOT_PATH.exists():
+        return defaults
+    try:
+        saved = json.loads(SNAPSHOT_PATH.read_text(encoding='utf-8'))
+        merged = {**defaults, **saved}
+        # Always reflect profile.json's current watched_repos list when editing locally
+        saved_by_name = {w['display_name'].lower(): w for w in saved.get('watched_repos', [])}
+        updated_watched = []
+        for item in config.get('repo_watcher', {}).get('watched_repos', []):
+            dname = item.get('display_name') or item['repo']
+            prev = saved_by_name.get(dname.lower())
+            if prev:
+                updated_watched.append({
+                    'display_name': dname,
+                    'summary': item.get('fallback_summary') or prev.get('summary', ''),
+                    'is_public': prev.get('is_public', bool(item.get('public_default', False))),
+                    'url': prev.get('url') if prev.get('is_public') else None,
+                    'stars': prev.get('stars', 0),
+                })
+            else:
+                is_pub = bool(item.get('public_default', False))
+                updated_watched.append({
+                    'display_name': dname,
+                    'summary': item.get('fallback_summary', ''),
+                    'is_public': is_pub,
+                    'url': f"https://github.com/{USER_NAME}/{item['repo']}" if is_pub else None,
+                    'stars': 0,
+                })
+        # Keep any previously discovered public repos if auto_discover_public is enabled
+        if config.get('repo_watcher', {}).get('auto_discover_public', False):
+            configured_names = {w['display_name'].lower() for w in updated_watched}
+            for prev in saved.get('watched_repos', []):
+                if prev.get('discovered') and prev['display_name'].lower() not in configured_names:
+                    updated_watched.append(prev)
+        merged['watched_repos'] = updated_watched
+        return merged
+    except Exception:
+        return defaults
+
+
+def save_snapshot(snapshot):
+    os.makedirs('cache', exist_ok=True)
+    SNAPSHOT_PATH.write_text(json.dumps(snapshot, indent=2) + '\n', encoding='utf-8')
+
+
+def make_dots(avail):
+    if avail <= 0:
+        return ''
+    if avail == 1:
+        return ' '
+    if avail == 2:
+        return '. '
+    return ' ' + ('.' * (avail - 2)) + ' '
+
+
+def fmt_int(value):
+    return f"{value:,}" if isinstance(value, int) else str(value)
+
+
+def resolve_rows(rows, age_str):
+    resolved = []
+    for row in rows:
+        key = str(row['key'])
+        val = age_str if str(row['value']).strip().upper() == 'AUTO' else str(row['value'])
+        resolved.append((key, val))
+    return resolved
+
+
+def build_project_rows(watched_repos):
+    """Convert watched_repos entries into clean neofetch rows for the SVG."""
+    rows = []
+    for item in watched_repos:
+        if item.get('discovered'):
+            continue
+        label = 'Public' if item['is_public'] else 'Upcoming'
+        val = f"{item['display_name']} ({item['summary']})" if item['summary'] else item['display_name']
+        rows.append((label, val))
+    return rows
+
+
+def compute_line_width(left_title, left_rows, right_title, right_rows, stats_title, stats):
+    needed = MIN_LINE_WIDTH
+    for title in (left_title, right_title, stats_title):
+        needed = max(needed, len(title) + 8)
+    for key, val in left_rows + right_rows:
+        needed = max(needed, 2 + len(key) + 1 + 4 + len(val))
+    repo_str = fmt_int(stats['repos'])
+    contrib_str = fmt_int(stats['contrib'])
+    star_str = fmt_int(stats['stars'])
+    commit_str = fmt_int(stats['commits'])
+    loc_str = fmt_int(stats['loc_total'])
+    add_str = fmt_int(stats['loc_add'])
+    del_str = fmt_int(stats['loc_del'])
+
+    needed = max(needed, 33 + max(3, 6 - len(repo_str)) + len(repo_str) + len(contrib_str) + 4 + len(star_str))
+    needed = max(needed, len('. Commits:') + 4 + len(commit_str))
+    needed = max(needed, 27 + 4 + len(loc_str) + len(add_str) + len(del_str))
+    return needed
+
+
+def render_ascii_line(line, row_idx, accent_enabled):
+    if not accent_enabled or row_idx not in WINDOW_ACCENT_SPANS:
+        return escape(line)
+    spans = WINDOW_ACCENT_SPANS[row_idx]
+    parts = []
+    pos = 0
+    for start, end in spans:
+        if start > pos:
+            parts.append(escape(line[pos:start]))
+        seg = line[start:end]
+        if seg:
+            parts.append(f'<tspan class="accent">{escape(seg)}</tspan>')
+        pos = end
+    if pos < len(line):
+        parts.append(escape(line[pos:]))
+    return ''.join(parts)
+
+
+def render_svg(config, ascii_lines, mode, age_str, snapshot):
+    theme = config['themes'][mode]
+    stats_cfg = config['stats_section']
+    left_title = str(config['left_section']['title'])
+    right_title = str(config['right_section']['title'])
+    stats_title = str(stats_cfg['title'])
+    window_title = str(config.get('window_title', f"{USER_NAME.lower()}@github: ~/profile"))
+    accent_enabled = bool(config.get('ascii_window_accent', True))
+
+    left_rows = resolve_rows(config['left_section']['rows'], age_str)
+    right_rows = resolve_rows(config['right_section']['rows'], age_str) + build_project_rows(snapshot['watched_repos'])
+
+    line_width = compute_line_width(left_title, left_rows, right_title, right_rows, stats_title, snapshot)
+
+    col_px = int(round(line_width * 9.0))
+    margin_x = 34
+    gutter_x = 56
+    svg_width = max(1100, margin_x * 2 + col_px * 2 + gutter_x)
+    lx = margin_x
+    rx = svg_width - margin_x - col_px
+
+    titlebar_h = 34
+    ascii_top = titlebar_h + 22
+    ascii_lh = 11
+    ascii_cols = max((len(line) for line in ascii_lines), default=0)
+    ascii_x = max(20, int(round((svg_width - ascii_cols * 5.95) / 2)))
+    divider_y = ascii_top + len(ascii_lines) * ascii_lh + 4
+    body_top_y = divider_y + 26
+    row_lh = 22
+
+    languages = snapshot.get('languages', []) if stats_cfg.get('show_languages', True) else []
+    lang_block_h = 46 if languages else 0
+
+    left_end_y = body_top_y + len(left_rows) * row_lh
+    stats_y = body_top_y + (len(right_rows) + 2) * row_lh
+    right_end_y = stats_y + 3 * row_lh + lang_block_h
+
+    content_bottom_y = max(left_end_y, right_end_y)
+    show_footer = stats_cfg.get('show_synced_footer', True) or stats_cfg.get('show_color_palette', True)
+    footer_div_y = content_bottom_y + 18
+    svg_height = (footer_div_y + 38) if show_footer else (content_bottom_y + 24)
+
+    def header_line(x, y, title):
+        dash_count = max(1, line_width - len(title) - 5)
+        return f'<tspan x="{x}" y="{y}">{escape(title)}</tspan> -' + ('—' * dash_count) + '-—-'
+
+    def kv_line(x, y, key, val_str, val_id=None, dots_id=None):
+        key_xml = '.'.join(f'<tspan class="key">{escape(part)}</tspan>' for part in key.split('.'))
+        prefix_len = 2 + len(key) + 1
+        dots = make_dots(line_width - prefix_len - len(val_str))
+        did = f' id="{dots_id}"' if dots_id else ''
+        vid = f' id="{val_id}"' if val_id else ''
+        return (
+            f'<tspan x="{x}" y="{y}" class="cc">. </tspan>{key_xml}:'
+            f'<tspan class="cc"{did}>{dots}</tspan>'
+            f'<tspan class="value"{vid}>{escape(val_str)}</tspan>'
+        )
+
+    ascii_tspans = '\n'.join(
+        f'<tspan x="{ascii_x}" y="{ascii_top + i * ascii_lh}">{render_ascii_line(line, i, accent_enabled)}</tspan>'
+        for i, line in enumerate(ascii_lines)
+    )
+
+    left_xml = [header_line(lx, body_top_y, left_title)]
+    for idx, (key, val) in enumerate(left_rows, start=1):
+        y = body_top_y + idx * row_lh
+        is_uptime = key.lower() == 'uptime'
+        left_xml.append(
+            kv_line(
+                lx,
+                y,
+                key,
+                val,
+                val_id='age_data' if is_uptime else None,
+                dots_id='age_data_dots' if is_uptime else None,
+            )
+        )
+
+    right_xml = [header_line(rx, body_top_y, right_title)]
+    for idx, (key, val) in enumerate(right_rows, start=1):
+        y = body_top_y + idx * row_lh
+        right_xml.append(kv_line(rx, y, key, val))
+
+    repo_str = fmt_int(snapshot['repos'])
+    contrib_str = fmt_int(snapshot['contrib'])
+    star_str = fmt_int(snapshot['stars'])
+    commit_str = fmt_int(snapshot['commits'])
+    loc_str = fmt_int(snapshot['loc_total'])
+    add_str = fmt_int(snapshot['loc_add'])
+    del_str = fmt_int(snapshot['loc_del'])
+
+    repo_dots = make_dots(max(3, 6 - len(repo_str)))
+    star_dots = make_dots(line_width - (33 + len(repo_dots) + len(repo_str) + len(contrib_str) + len(star_str)))
+    loc_dots = make_dots(line_width - (27 + len(loc_str) + len(add_str) + len(del_str)))
+
+    right_xml.append(header_line(rx, stats_y, stats_title))
+    right_xml.append(
+        f'<tspan x="{rx}" y="{stats_y + row_lh}" class="cc">. </tspan>'
+        f'<tspan class="key">Repos</tspan>:<tspan class="cc" id="repo_data_dots">{repo_dots}</tspan>'
+        f'<tspan class="value" id="repo_data">{repo_str}</tspan> '
+        f'{{<tspan class="key">Contributed</tspan>: <tspan class="value" id="contrib_data">{contrib_str}</tspan>}} | '
+        f'<tspan class="key">Stars</tspan>:<tspan class="cc" id="star_data_dots">{star_dots}</tspan>'
+        f'<tspan class="value" id="star_data">{star_str}</tspan>'
+    )
+    right_xml.append(
+        kv_line(rx, stats_y + row_lh * 2, 'Commits', commit_str, val_id='commit_data', dots_id='commit_data_dots')
+    )
+    right_xml.append(
+        f'<tspan x="{rx}" y="{stats_y + row_lh * 3}" class="cc">. </tspan>'
+        f'<tspan class="key">Lines of Code</tspan>:<tspan class="cc" id="loc_data_dots">{loc_dots}</tspan>'
+        f'<tspan class="value" id="loc_data">{loc_str}</tspan> '
+        f'( <tspan class="addColor" id="loc_add">{add_str}</tspan><tspan class="addColor">++</tspan>, '
+        f'<tspan class="delColor" id="loc_del">{del_str}</tspan><tspan class="delColor">--</tspan> )'
+    )
+
+    # Segmented top languages bar + compact legend
+    lang_xml = ''
+    if languages:
+        bar_x = rx
+        bar_y = stats_y + row_lh * 3 + 14
+        bar_w = col_px
+        bar_h = 8
+        total_pct = sum(float(l['percent']) for l in languages) or 100.0
+        rects = []
+        cur_x = float(bar_x)
+        for i, lang in enumerate(languages):
+            seg_w = (bar_x + bar_w - cur_x) if i == len(languages) - 1 else (bar_w * (float(lang['percent']) / total_pct))
+            rects.append(
+                f'<rect x="{cur_x:.2f}" y="{bar_y}" width="{max(2.0, seg_w):.2f}" height="{bar_h}" fill="{escape(lang["color"])}"/>'
+            )
+            cur_x += seg_w
+
+        legend_y = bar_y + 25
+        legend_items = []
+        item_widths = [14.0 + len(f"{lang['name']} {float(lang['percent']):.0f}%") * 7.6 for lang in languages]
+        total_item_w = sum(item_widths)
+        gap = max(12.0, (bar_w - total_item_w) / max(1, len(languages) - 1)) if len(languages) > 1 else 0.0
+        ix = float(bar_x)
+        for lang, iw in zip(languages, item_widths):
+            pct_text = f"{float(lang['percent']):.0f}%"
+            legend_items.append(
+                f'<circle cx="{ix + 4:.1f}" cy="{legend_y - 4}" r="3.5" fill="{escape(lang["color"])}"/>'
+                f'<text x="{ix + 12:.1f}" y="{legend_y}" class="legend">{escape(lang["name"])} <tspan class="muted">{pct_text}</tspan></text>'
+            )
+            ix += iw + gap
+
+        lang_xml = (
+            f'<clipPath id="langBarClip"><rect x="{bar_x}" y="{bar_y}" width="{bar_w}" height="{bar_h}" rx="4"/></clipPath>\n'
+            f'<g clip-path="url(#langBarClip)">\n' + '\n'.join(rects) + '\n</g>\n'
+            + '\n'.join(legend_items) + '\n'
+        )
+
+    # Bottom footer: neofetch color palette + synced timestamp
+    footer_xml = ''
+    if show_footer:
+        parts = [
+            f'<line x1="{margin_x}" y1="{footer_div_y}" x2="{svg_width - margin_x}" y2="{footer_div_y}" stroke="{theme["divider"]}" stroke-width="1"/>'
+        ]
+        if stats_cfg.get('show_color_palette', True):
+            swatches = theme.get('palette', [])
+            swatch_y = footer_div_y + 13
+            for i, col in enumerate(swatches):
+                parts.append(
+                    f'<rect x="{margin_x + i * 24}" y="{swatch_y}" width="18" height="10" rx="2.5" fill="{escape(col)}"/>'
+                )
+        if stats_cfg.get('show_synced_footer', True):
+            synced_at = snapshot.get('synced_at') or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
+            parts.append(
+                f'<text x="{svg_width - margin_x}" y="{footer_div_y + 22}" text-anchor="end" class="footer">synced {escape(synced_at)} UTC</text>'
+            )
+        footer_xml = '\n'.join(parts) + '\n'
+
+    svg = (
+        "<?xml version='1.0' encoding='UTF-8'?>\n"
+        f'<svg xmlns="http://www.w3.org/2000/svg" font-family="ConsolasFallback,Consolas,monospace" width="{svg_width}px" height="{svg_height}px" font-size="15px">\n'
+        "<style>\n"
+        "@font-face {\n"
+        "src: local('Consolas'), local('Consolas Bold');\n"
+        "font-family: 'ConsolasFallback';\n"
+        "font-display: swap;\n"
+        "-webkit-size-adjust: 109%;\n"
+        "size-adjust: 109%;\n"
+        "}\n"
+        ".ascii {font-size: 10px;}\n"
+        f".titlebar {{font-size: 12.5px; fill: {theme['muted']};}}\n"
+        f".accent {{fill: {theme['accent']};}}\n"
+        f".key {{fill: {theme['key']};}}\n"
+        f".value {{fill: {theme['value']};}}\n"
+        f".addColor {{fill: {theme['add']};}}\n"
+        f".delColor {{fill: {theme['del']};}}\n"
+        f".cc {{fill: {theme['dots']};}}\n"
+        f".legend {{font-size: 12.5px; fill: {theme['fg']};}}\n"
+        f".muted {{fill: {theme['muted']};}}\n"
+        f".footer {{font-size: 12px; fill: {theme['muted']};}}\n"
+        "text, tspan {white-space: pre;}\n"
+        "</style>\n"
+        "<defs>\n"
+        f'<clipPath id="cardClip"><rect width="{svg_width}px" height="{svg_height}px" rx="15"/></clipPath>\n'
+        "</defs>\n"
+        '<g clip-path="url(#cardClip)">\n'
+        f'<rect width="{svg_width}px" height="{svg_height}px" fill="{theme["bg"]}"/>\n'
+        f'<rect width="{svg_width}px" height="{titlebar_h}px" fill="{theme["titlebar_bg"]}"/>\n'
+        f'<line x1="0" y1="{titlebar_h}" x2="{svg_width}" y2="{titlebar_h}" stroke="{theme["divider"]}" stroke-width="1"/>\n'
+        '<circle cx="22" cy="17" r="5.5" fill="#ff5f56"/>\n'
+        '<circle cx="40" cy="17" r="5.5" fill="#ffbd2e"/>\n'
+        '<circle cx="58" cy="17" r="5.5" fill="#27c93f"/>\n'
+        f'<text x="{svg_width // 2}" y="21" text-anchor="middle" class="titlebar">{escape(window_title)}</text>\n'
+        f'<text x="{ascii_x}" y="{ascii_top}" fill="{theme["fg"]}" class="ascii">\n'
+        f"{ascii_tspans}\n"
+        "</text>\n"
+        f'<line x1="{margin_x}" y1="{divider_y}" x2="{svg_width - margin_x}" y2="{divider_y}" stroke="{theme["divider"]}" stroke-width="1"/>\n'
+        f'<text x="{lx}" y="{body_top_y}" fill="{theme["fg"]}">\n'
+        + '\n'.join(left_xml)
+        + "\n</text>\n"
+        f'<text x="{rx}" y="{body_top_y}" fill="{theme["fg"]}">\n'
+        + '\n'.join(right_xml)
+        + "\n</text>\n"
+        + lang_xml
+        + footer_xml
+        + "</g>\n"
+        f'<rect x="0.5" y="0.5" width="{svg_width - 1}" height="{svg_height - 1}" rx="15" fill="none" stroke="{theme["divider"]}" stroke-width="1"/>\n'
+        "</svg>\n"
+    )
+    ET.fromstring(svg.encode('utf-8'))
+    return svg
+
+
+def render_readme(config, snapshot):
+    """Generate README.md with dark/light SVG and auto-updated clickable repo links."""
+    lines = [
+        '<div align="center">',
+        '  <picture>',
+        '    <source media="(prefers-color-scheme: dark)" srcset="dark_mode.svg">',
+        '    <img alt="MikeWise GitHub Profile Terminal" src="light_mode.svg">',
+        '  </picture>',
+    ]
+    if config.get('repo_watcher', {}).get('show_readme_links', True):
+        links = []
+        for item in snapshot.get('watched_repos', []):
+            if item['is_public'] and item.get('url'):
+                stars = f" ★ {item['stars']}" if item.get('stars', 0) > 0 else ''
+                links.append(f'<a href="{escape(item["url"])}"><code>{escape(item["display_name"])}</code></a>{stars}')
+            else:
+                links.append(f'<code>{escape(item["display_name"])}</code> <em>(coming soon)</em>')
+        if links:
+            lines.append('')
+            lines.append('  <p><sub><strong>Repositories:</strong> ' + ' &nbsp;·&nbsp; '.join(links) + '</sub></p>')
+    lines.append('</div>')
+    return '\n'.join(lines) + '\n'
+
+
+def main():
+    global HEADERS, USER_NAME, OWNER_ID
+    parser = argparse.ArgumentParser(description='Rebuild profile SVGs and README.md from profile.json.')
+    parser.add_argument(
+        '--local',
+        action='store_true',
+        help='Rebuild locally from profile.json + ascii_art.txt without calling GitHub API.',
+    )
+    args = parser.parse_args()
+
+    config = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
+    ascii_lines = ASCII_PATH.read_text(encoding='utf-8').splitlines()
+    USER_NAME = os.environ.get('USER_NAME') or config.get('username', 'MikeWIseX0')
+    stats_cfg = config['stats_section']
+
+    token = os.environ.get('ACCESS_TOKEN')
+    if args.local or not token:
+        created_str = stats_cfg.get('account_created', '2022-11-12')
+        created_dt = datetime.date.fromisoformat(created_str[:10])
+        age_str = elapsed_ymd(created_dt)
+        snapshot = load_snapshot(config)
+        mode_note = 'local (preserved snapshot stats)'
+    else:
+        HEADERS = {'authorization': f'bearer {token}'}
+        user_data, acc_date = user_getter(USER_NAME)
+        OWNER_ID = user_data
+        created_dt = datetime.date.fromisoformat(acc_date[:10])
+        age_str = elapsed_ymd(created_dt)
+
+        owner_nodes = fetch_repos_metadata(['OWNER'], 'owner_repos_query')
+        contrib_nodes = fetch_repos_metadata(['OWNER', 'COLLABORATOR', 'ORGANIZATION_MEMBER'], 'contrib_repos_query')
+
+        exclude_forks = bool(stats_cfg.get('exclude_forks', True))
+        filtered_owner = [n for n in owner_nodes if not (exclude_forks and n['isFork'])]
+
+        commits, loc_add, loc_del, loc_total = cache_builder(contrib_nodes, 4)
+        languages = aggregate_languages(filtered_owner, int(stats_cfg.get('max_languages', 4)))
+        watched_repos = build_watched_status(config, owner_nodes)
+
+        snapshot = {
+            'repos': len(filtered_owner),
+            'contrib': len(contrib_nodes),
+            'stars': sum(n.get('stargazerCount', 0) for n in filtered_owner),
+            'commits': commits,
+            'loc_add': loc_add,
+            'loc_del': loc_del,
+            'loc_total': loc_total,
+            'languages': languages or stats_cfg.get('fallback_languages', []),
+            'watched_repos': watched_repos,
+            'synced_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d'),
+        }
+        save_snapshot(snapshot)
+        mode_note = f"live GitHub GraphQL ({sum(QUERY_COUNT.values())} API calls)"
+
+    Path('dark_mode.svg').write_text(render_svg(config, ascii_lines, 'dark', age_str, snapshot), encoding='utf-8')
+    Path('light_mode.svg').write_text(render_svg(config, ascii_lines, 'light', age_str, snapshot), encoding='utf-8')
+    README_PATH.write_text(render_readme(config, snapshot), encoding='utf-8')
+    print(f'Rebuilt dark_mode.svg, light_mode.svg, and README.md [{mode_note}]')
+
+
+if __name__ == '__main__':
+    main()
