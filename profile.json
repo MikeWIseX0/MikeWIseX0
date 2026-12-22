@@ -17,33 +17,24 @@
       { "key": "Stack.Frontend", "value": "Vite, React, Tailwind CSS" },
       { "key": "Languages.Real", "value": "Arabic, English" },
       { "spacer": true },
-      { "key": "Philosophy", "value": "100% honest vibecoded systems & apps" }
+      { "key": "Philosophy", "value": "vibecoded systems & apps" }
     ]
   },
   "right_section": {
     "title": "- Focus & Projects",
     "rows": [
       { "key": "Systems", "value": "Automation, Self-Hosting, Cybersecurity" },
-      { "key": "Mindset", "value": "Efficiency, Optimization, Boredom Builds" }
+      { "key": "Mindset", "value": "Efficiency, Optimization" },
+      { "key": "Latest", "value": "AUTO_LATEST_REPO" },
+      { "key": "Upcoming", "value": "WispPDF (Pure Rust PDF compressor)" }
     ]
   },
   "repo_watcher": {
-    "auto_discover_public": true,
     "show_readme_links": true,
-    "ignore_repos": ["MaintainRedditStreak"],
-    "watched_repos": [
-      {
-        "repo": "reddautomate",
-        "display_name": "reddautomate",
-        "fallback_summary": "Python streak automation",
-        "public_default": true
-      },
-      {
-        "repo": "WispPDF-",
-        "display_name": "WispPDF",
-        "fallback_summary": "Pure Rust PDF compressor",
-        "public_default": false
-      }
+    "max_readme_repos": 4,
+    "exclude_forks": true,
+    "ignore_repos": [
+      "MaintainRedditStreak"
     ]
   },
   "stats_section": {
@@ -54,12 +45,6 @@
     "contributed_requires_commits": true,
     "show_languages": true,
     "max_languages": 4,
-    "fallback_languages": [
-      { "name": "Python", "percent": 58.0, "color": "#3572A5" },
-      { "name": "Rust", "percent": 22.0, "color": "#dea584" },
-      { "name": "TypeScript", "percent": 12.0, "color": "#3178c6" },
-      { "name": "C#", "percent": 8.0, "color": "#178600" }
-    ],
     "show_synced_footer": false,
     "show_color_palette": false
   },
@@ -75,8 +60,7 @@
       "add": "#3fb950",
       "del": "#f85149",
       "dots": "#424a57",
-      "divider": "#30363d",
-      "palette": ["#21262d", "#f85149", "#3fb950", "#d29922", "#58a6ff", "#bc8cff", "#39c5cf", "#c9d1d9"]
+      "divider": "#30363d"
     },
     "light": {
       "bg": "#f6f8fa",
@@ -89,8 +73,7 @@
       "add": "#1a7f37",
       "del": "#cf222e",
       "dots": "#c2cfde",
-      "divider": "#d0d7de",
-      "palette": ["#24292f", "#cf222e", "#1a7f37", "#9a6700", "#0969da", "#8250df", "#1b7c83", "#6e7781"]
+      "divider": "#d0d7de"
     }
   }
 }

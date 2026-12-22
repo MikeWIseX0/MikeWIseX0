@@ -4,5 +4,5 @@
     <img alt="MikeWise GitHub Profile Terminal" src="light_mode.svg">
   </picture>
 
-  <p><sub><strong>Repositories:</strong> <a href="https://github.com/MikeWIseX0/reddautomate"><code>reddautomate</code></a> ★ 1 &nbsp;·&nbsp; <code>WispPDF</code> <em>(coming soon)</em></sub></p>
+  <p><sub><strong>Latest Repositories:</strong> <a href="https://github.com/MikeWIseX0/reddautomate"><code>reddautomate</code></a> ★ 1</sub></p>
 </div>

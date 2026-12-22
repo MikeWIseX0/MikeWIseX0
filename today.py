@@ -108,6 +108,8 @@ def fetch_repos_metadata(owner_affiliation, query_key, cursor=None, nodes=None):
                             description
                             isFork
                             isPrivate
+                            pushedAt
+                            updatedAt
                             stargazerCount
                             primaryLanguage {
                                 name
@@ -320,97 +322,59 @@ def aggregate_languages(nodes, max_languages=4):
     return result
 
 
-def build_watched_status(config, owner_nodes):
-    """Resolve live status for watched_repos and optional auto-discovered public repos."""
+def shorten_summary(text, max_len=24):
+    """Trim a repository description cleanly on a word boundary."""
+    clean = ' '.join((text or '').split())
+    if not clean:
+        return ''
+    if len(clean) <= max_len:
+        return clean
+    cut = clean[:max_len - 1].rsplit(' ', 1)[0].rstrip('.,;:-')
+    return (cut or clean[:max_len - 1]) + '…'
+
+
+def build_public_repos(config, owner_nodes):
+    """Automatically collect public repos sorted by most recently updated."""
     watcher_cfg = config.get('repo_watcher', {})
-    by_name = {node['name'].lower(): node for node in owner_nodes}
+    exclude_forks = bool(watcher_cfg.get('exclude_forks', True))
     profile_repo_lower = USER_NAME.lower()
     ignored = {name.lower() for name in watcher_cfg.get('ignore_repos', [])}
 
-    entries = []
-    seen = set()
-    for item in watcher_cfg.get('watched_repos', []):
-        repo_key = item['repo'].lower()
-        if repo_key in ignored:
-            continue
-        seen.add(repo_key)
-        display_name = item.get('display_name') or item['repo']
-        fallback_summary = item.get('fallback_summary', '')
-        node = by_name.get(repo_key)
-        if node is None:
-            is_public = bool(item.get('public_default', False))
-            entries.append({
-                'display_name': display_name,
-                'summary': fallback_summary,
-                'is_public': is_public,
-                'url': f"https://github.com/{USER_NAME}/{item['repo']}" if is_public else None,
-                'stars': 0,
-            })
-        elif node['isPrivate']:
-            # Privacy-safe: never store private repo URL or private description
-            entries.append({
-                'display_name': display_name,
-                'summary': fallback_summary,
-                'is_public': False,
-                'url': None,
-                'stars': 0,
-            })
-        else:
-            entries.append({
-                'display_name': display_name,
-                'summary': fallback_summary or (node.get('description') or ''),
-                'is_public': True,
-                'url': node['url'],
-                'stars': node.get('stargazerCount', 0),
-            })
+    candidates = [
+        n for n in owner_nodes
+        if not n['isPrivate']
+        and not (exclude_forks and n['isFork'])
+        and n['name'].lower() not in ignored
+        and n['name'].lower() != profile_repo_lower
+    ]
+    candidates.sort(key=lambda n: n.get('pushedAt') or n.get('updatedAt') or '', reverse=True)
 
-    if watcher_cfg.get('auto_discover_public', False):
-        public_originals = [
-            n for n in owner_nodes
-            if not n['isPrivate']
-            and not n['isFork']
-            and n['name'].lower() not in seen
-            and n['name'].lower() not in ignored
-            and n['name'].lower() != profile_repo_lower
-        ]
-        public_originals.sort(key=lambda n: n.get('stargazerCount', 0), reverse=True)
-        for node in public_originals:
-            lang = (node.get('primaryLanguage') or {}).get('name')
-            desc = (node.get('description') or '').strip()
-            summary = desc[:34] + ('...' if len(desc) > 37 else '') if desc else (f"{lang} project" if lang else 'Public repository')
-            entries.append({
-                'display_name': node['name'],
-                'summary': summary,
-                'is_public': True,
-                'url': node['url'],
-                'stars': node.get('stargazerCount', 0),
-                'discovered': True,
-            })
+    entries = []
+    for node in candidates:
+        lang = (node.get('primaryLanguage') or {}).get('name')
+        desc = shorten_summary(node.get('description') or '', max_len=24)
+        summary = desc or (f"{lang} project" if lang else '')
+        entries.append({
+            'display_name': node['name'],
+            'summary': summary,
+            'url': node['url'],
+            'stars': node.get('stargazerCount', 0),
+            'pushed_at': node.get('pushedAt') or node.get('updatedAt') or '',
+        })
     return entries
 
 
 def default_snapshot(config):
-    stats_cfg = config['stats_section']
-    watched = []
-    for item in config.get('repo_watcher', {}).get('watched_repos', []):
-        is_pub = bool(item.get('public_default', False))
-        watched.append({
-            'display_name': item.get('display_name') or item['repo'],
-            'summary': item.get('fallback_summary', ''),
-            'is_public': is_pub,
-            'url': f"https://github.com/{USER_NAME}/{item['repo']}" if is_pub else None,
-            'stars': 1 if item['repo'].lower() == 'reddautomate' else 0,
-        })
     return {
-        'repos': 2 if stats_cfg.get('exclude_forks', True) else 7,
-        'contrib': 7,
-        'stars': 1,
+        'repos': 0,
+        'contrib': 0,
+        'stars': 0,
         'commits': 0,
         'loc_add': 0,
         'loc_del': 0,
         'loc_total': 0,
-        'languages': stats_cfg.get('fallback_languages', []),
-        'watched_repos': watched,
+        'languages': [],
+        'public_repos': [],
         'synced_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d'),
     }
 
@@ -422,45 +386,25 @@ def load_snapshot(config):
     try:
         saved = json.loads(SNAPSHOT_PATH.read_text(encoding='utf-8'))
         merged = {**defaults, **saved}
-        # Always reflect profile.json's current watched_repos and ignore_repos when editing locally
         ignored = {name.lower() for name in config.get('repo_watcher', {}).get('ignore_repos', [])}
-        saved_by_name = {w['display_name'].lower(): w for w in saved.get('watched_repos', [])}
-        updated_watched = []
-        for item in config.get('repo_watcher', {}).get('watched_repos', []):
-            if item['repo'].lower() in ignored:
-                continue
-            dname = item.get('display_name') or item['repo']
-            if dname.lower() in ignored:
-                continue
-            prev = saved_by_name.get(dname.lower())
-            if prev:
-                updated_watched.append({
-                    'display_name': dname,
-                    'summary': item.get('fallback_summary') or prev.get('summary', ''),
-                    'is_public': prev.get('is_public', bool(item.get('public_default', False))),
-                    'url': prev.get('url') if prev.get('is_public') else None,
-                    'stars': prev.get('stars', 0),
-                })
-            else:
-                is_pub = bool(item.get('public_default', False))
-                updated_watched.append({
-                    'display_name': dname,
-                    'summary': item.get('fallback_summary', ''),
-                    'is_public': is_pub,
-                    'url': f"https://github.com/{USER_NAME}/{item['repo']}" if is_pub else None,
-                    'stars': 0,
-                })
-        # Keep any previously discovered public repos if auto_discover_public is enabled
-        if config.get('repo_watcher', {}).get('auto_discover_public', False):
-            configured_names = {w['display_name'].lower() for w in updated_watched}
-            for prev in saved.get('watched_repos', []):
-                if (
-                    prev.get('discovered')
-                    and prev['display_name'].lower() not in configured_names
-                    and prev['display_name'].lower() not in ignored
-                ):
-                    updated_watched.append(prev)
-        merged['watched_repos'] = updated_watched
+        # Support migrating cleanly from legacy watched_repos snapshot format
+        raw_repos = saved.get('public_repos')
+        if raw_repos is None:
+            raw_repos = [
+                {
+                    'display_name': w['display_name'],
+                    'summary': shorten_summary(w.get('summary', ''), max_len=24),
+                    'url': w.get('url'),
+                    'stars': w.get('stars', 0),
+                    'pushed_at': w.get('pushed_at', ''),
+                }
+                for w in saved.get('watched_repos', [])
+                if w.get('is_public') and w.get('url')
+            ]
+        merged['public_repos'] = [
+            r for r in raw_repos
+            if r.get('display_name', '').lower() not in ignored
+        ]
         return merged
     except Exception:
         return defaults
@@ -485,28 +429,31 @@ def fmt_int(value):
     return f"{value:,}" if isinstance(value, int) else str(value)
 
 
-def resolve_rows(rows, age_str):
+def format_latest_repo(public_repos):
+    """Format the most recently updated public repo for AUTO_LATEST_REPO rows."""
+    if not public_repos:
+        return 'None yet'
+    latest = public_repos[0]
+    summary = latest.get('summary', '')
+    return f"{latest['display_name']} ({summary})" if summary else latest['display_name']
+
+
+def resolve_rows(rows, age_str, latest_repo_str=''):
     resolved = []
     for row in rows:
         if row.get('spacer'):
             resolved.append((None, None))
             continue
         key = str(row['key'])
-        val = age_str if str(row['value']).strip().upper() == 'AUTO' else str(row['value'])
+        raw_val = str(row['value']).strip()
+        if raw_val.upper() == 'AUTO':
+            val = age_str
+        elif raw_val.upper() == 'AUTO_LATEST_REPO':
+            val = latest_repo_str
+        else:
+            val = str(row['value'])
         resolved.append((key, val))
     return resolved
-
-
-def build_project_rows(watched_repos):
-    """Convert watched_repos entries into clean neofetch rows for the SVG."""
-    rows = []
-    for item in watched_repos:
-        if item.get('discovered'):
-            continue
-        label = 'Public' if item['is_public'] else 'Upcoming'
-        val = f"{item['display_name']} ({item['summary']})" if item['summary'] else item['display_name']
-        rows.append((label, val))
-    return rows
 
 
 def compute_line_width(left_title, left_rows, right_title, right_rows, stats_title, stats):
@@ -561,8 +508,9 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     ascii_window_title = str(config.get('ascii_window_title', 'PROJECT.EXE'))
     animations_enabled = bool(config.get('animations', True))
 
-    left_rows = resolve_rows(config['left_section']['rows'], age_str)
-    right_rows = resolve_rows(config['right_section']['rows'], age_str) + build_project_rows(snapshot['watched_repos'])
+    latest_repo_str = format_latest_repo(snapshot.get('public_repos', []))
+    left_rows = resolve_rows(config['left_section']['rows'], age_str, latest_repo_str)
+    right_rows = resolve_rows(config['right_section']['rows'], age_str, latest_repo_str)
 
     line_width = compute_line_width(left_title, left_rows, right_title, right_rows, stats_title, snapshot)
 
@@ -918,17 +866,17 @@ def render_readme(config, snapshot):
         '    <img alt="MikeWise GitHub Profile Terminal" src="light_mode.svg">',
         '  </picture>',
     ]
-    if config.get('repo_watcher', {}).get('show_readme_links', True):
+    watcher_cfg = config.get('repo_watcher', {})
+    if watcher_cfg.get('show_readme_links', True):
+        max_repos = int(watcher_cfg.get('max_readme_repos', 4))
         links = []
-        for item in snapshot.get('watched_repos', []):
-            if item['is_public'] and item.get('url'):
+        for item in snapshot.get('public_repos', [])[:max_repos]:
+            if item.get('url'):
                 stars = f" ★ {item['stars']}" if item.get('stars', 0) > 0 else ''
                 links.append(f'<a href="{escape(item["url"])}"><code>{escape(item["display_name"])}</code></a>{stars}')
-            else:
-                links.append(f'<code>{escape(item["display_name"])}</code> <em>(coming soon)</em>')
         if links:
             lines.append('')
-            lines.append('  <p><sub><strong>Repositories:</strong> ' + ' &nbsp;·&nbsp; '.join(links) + '</sub></p>')
+            lines.append('  <p><sub><strong>Latest Repositories:</strong> ' + ' &nbsp;·&nbsp; '.join(links) + '</sub></p>')
     lines.append('</div>')
     return '\n'.join(lines) + '\n'
 
@@ -983,7 +931,7 @@ def main():
         commits, loc_add, loc_del, loc_total, contributed_with_commits = cache_builder(filtered_contrib, 4)
         contrib_count = contributed_with_commits if contributed_requires_commits else len(filtered_contrib)
         languages = aggregate_languages(filtered_owner, int(stats_cfg.get('max_languages', 4)))
-        watched_repos = build_watched_status(config, owner_nodes)
+        public_repos = build_public_repos(config, owner_nodes)
 
         snapshot = {
             'repos': len(filtered_owner),
@@ -993,8 +941,8 @@ def main():
             'loc_add': loc_add,
             'loc_del': loc_del,
             'loc_total': loc_total,
-            'languages': languages or stats_cfg.get('fallback_languages', []),
-            'watched_repos': watched_repos,
+            'languages': languages,
+            'public_repos': public_repos,
             'synced_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d'),
         }
         save_snapshot(snapshot)
