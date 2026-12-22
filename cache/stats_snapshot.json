@@ -42,14 +42,6 @@
       "is_public": false,
       "url": null,
       "stars": 0
-    },
-    {
-      "display_name": "MaintainRedditStreak",
-      "summary": "Maintain reddit streak by upvoting...",
-      "is_public": true,
-      "url": "https://github.com/MikeWIseX0/MaintainRedditStreak",
-      "stars": 0,
-      "discovered": true
     }
   ],
   "synced_at": "2026-12-22"
