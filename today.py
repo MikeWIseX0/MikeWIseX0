@@ -1,13 +1,16 @@
 import argparse
 import calendar
+import concurrent.futures
 import datetime
+import gzip
 import hashlib
+import http.client
 import json
 import os
+import ssl
 import sys
+import threading
 import time
-import urllib.error
-import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -20,11 +23,15 @@ README_PATH = BASE_DIR / 'README.md'
 SNAPSHOT_PATH = BASE_DIR / 'cache' / 'stats_snapshot.json'
 MIN_LINE_WIDTH = 54
 CACHE_COMMENT_LINES = 4
+MAX_LOC_WORKERS = 4
 QUERY_COUNT = {
     'fingerprint_query': 0,
     'user_repos_query': 0,
     'commit_history_query': 0,
 }
+_QUERY_LOCK = threading.Lock()
+_THREAD_LOCAL = threading.local()
+_SSL_CONTEXT = ssl.create_default_context()
 HEADERS = {}
 USER_NAME = 'MikeWIseX0'
 OWNER_ID = None
@@ -70,46 +77,68 @@ def elapsed_ymd(start_date, today=None):
 
 
 def query_count(func_id):
-    QUERY_COUNT[func_id] += 1
+    with _QUERY_LOCK:
+        QUERY_COUNT[func_id] += 1
+
+
+def _get_https_conn():
+    """Return a thread-local persistent HTTPSConnection for HTTP/1.1 Keep-Alive reuse."""
+    conn = getattr(_THREAD_LOCAL, 'conn', None)
+    if conn is None:
+        conn = http.client.HTTPSConnection('api.github.com', timeout=30, context=_SSL_CONTEXT)
+        _THREAD_LOCAL.conn = conn
+    return conn
+
+
+def _reset_https_conn():
+    conn = getattr(_THREAD_LOCAL, 'conn', None)
+    if conn is not None:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        _THREAD_LOCAL.conn = None
 
 
 def graphql_post(func_name, query, variables, raise_on_error=True, retries=2):
-    """Send a GitHub GraphQL request using Python stdlib urllib with transient 5xx retry."""
+    """Send a GitHub GraphQL request over a persistent gzip-enabled Keep-Alive TLS socket."""
     body = json.dumps({'query': query, 'variables': variables}).encode('utf-8')
-    req = urllib.request.Request(
-        'https://api.github.com/graphql',
-        data=body,
-        headers={
-            **HEADERS,
-            'Content-Type': 'application/json',
-            'User-Agent': f'{USER_NAME}-profile-builder',
-        },
-        method='POST',
-    )
+    req_headers = {
+        **HEADERS,
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'gzip',
+        'Connection': 'keep-alive',
+        'User-Agent': f'{USER_NAME}-profile-builder',
+    }
     status = 0
     raw = ''
     for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                status = resp.status
-                raw = resp.read().decode('utf-8')
-            break
-        except urllib.error.HTTPError as err:
-            status = err.code
-            raw = err.read().decode('utf-8', errors='replace')
+            conn = _get_https_conn()
+            conn.request('POST', '/graphql', body=body, headers=req_headers)
+            resp = conn.getresponse()
+            status = resp.status
+            raw_bytes = resp.read()
+            if (resp.getheader('Content-Encoding') or '').lower() == 'gzip':
+                raw_bytes = gzip.decompress(raw_bytes)
+            raw = raw_bytes.decode('utf-8', errors='replace')
+            if status == 200:
+                break
             if status in (502, 503, 504) and attempt < retries:
+                _reset_https_conn()
                 time.sleep(1.5 * (attempt + 1))
                 continue
             if not raise_on_error:
                 return status, raw
-            raise RuntimeError(f"{func_name} failed with HTTP {status}") from err
-        except urllib.error.URLError as err:
+            raise RuntimeError(f"{func_name} failed with HTTP {status}")
+        except (http.client.HTTPException, OSError) as err:
+            _reset_https_conn()
             if attempt < retries:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             if not raise_on_error:
-                return 0, str(err.reason)
-            raise RuntimeError(f"{func_name} network error: {err.reason}") from err
+                return 0, str(err)
+            raise RuntimeError(f"{func_name} network error: {err}") from err
 
     try:
         payload = json.loads(raw)
@@ -144,9 +173,30 @@ def compute_config_hash():
     return h.hexdigest()
 
 
+def fingerprint_from_nodes(nodes):
+    """Compute a deterministic privacy-safe SHA-256 fingerprint from repository metadata nodes."""
+    rows = []
+    for n in nodes:
+        if not n or not n.get('nameWithOwner'):
+            continue
+        commit_total = (((n.get('defaultBranchRef') or {}).get('target') or {}).get('history') or {}).get('totalCount', 0)
+        rows.append((
+            n['nameWithOwner'],
+            bool(n.get('isPrivate')),
+            bool(n.get('isFork')),
+            int(n.get('stargazerCount', 0)),
+            int(commit_total),
+            n.get('pushedAt') or '',
+            n.get('updatedAt') or '',
+            n.get('description') or '',
+        ))
+    rows.sort()
+    return hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
 def fetch_remote_fingerprint():
     """1-call lightweight check across all accessible repos to detect any remote change."""
-    rows = []
+    nodes_by_name = {}
     cursor = None
     query = '''
     query ($login: String!, $cursor: String) {
@@ -189,25 +239,13 @@ def fetch_remote_fingerprint():
         repos = (payload.get('data') or {}).get('user', {}).get('repositories') or {}
         for edge in repos.get('edges') or []:
             n = (edge or {}).get('node')
-            if not n:
-                continue
-            commit_total = (((n.get('defaultBranchRef') or {}).get('target') or {}).get('history') or {}).get('totalCount', 0)
-            rows.append((
-                n['nameWithOwner'],
-                bool(n.get('isPrivate')),
-                bool(n.get('isFork')),
-                int(n.get('stargazerCount', 0)),
-                int(commit_total),
-                n.get('pushedAt') or '',
-                n.get('updatedAt') or '',
-                n.get('description') or '',
-            ))
+            if n and n.get('nameWithOwner'):
+                nodes_by_name[n['nameWithOwner'].lower()] = n
         if not (repos.get('pageInfo') or {}).get('hasNextPage'):
             break
         cursor = repos['pageInfo']['endCursor']
 
-    rows.sort()
-    return hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode('utf-8')).hexdigest()
+    return fingerprint_from_nodes(nodes_by_name.values())
 
 
 def fetch_user_and_repos():
@@ -291,7 +329,7 @@ def fetch_user_and_repos():
     return owner_id, created_at, list(nodes_by_name.values())
 
 
-def fetch_repo_loc(owner, repo_name, cache_entries, cache_comment):
+def fetch_repo_loc(owner, repo_name):
     """Iteratively paginate a repository's commit history and sum commits and LOC by OWNER_ID."""
     addition_total = 0
     deletion_total = 0
@@ -334,7 +372,6 @@ def fetch_repo_loc(owner, repo_name, cache_entries, cache_comment):
             raise_on_error=False,
         )
         if status != 200 or not isinstance(payload, dict) or 'errors' in payload:
-            write_cache_file(cache_entries, cache_comment)
             if status == 403:
                 raise RuntimeError('GitHub secondary rate limit hit while fetching commit history.')
             raise RuntimeError(f"commit_history_query failed with HTTP {status}")
@@ -401,13 +438,22 @@ def write_cache_file(entries, comment):
     cache_path().write_text(''.join(lines), encoding='utf-8', newline='\n')
 
 
+def _fetch_repo_loc_worker(owner, repo_name):
+    """Worker wrapper that ensures thread-local keep-alive sockets are closed before thread exit."""
+    try:
+        return fetch_repo_loc(owner, repo_name)
+    finally:
+        _reset_https_conn()
+
+
 def cache_builder(nodes, comment_size=CACHE_COMMENT_LINES, force_cache=False):
-    """Incrementally update commit/LOC cache keyed by repo_hash without wiping unchanged repos."""
+    """Incrementally update commit/LOC cache keyed by repo_hash, fetching dirty repos concurrently."""
     cache_comment, prev_entries = read_cache_file(comment_size)
     if force_cache:
         prev_entries = {}
 
     active_entries = {}
+    dirty_jobs = []
     for node in nodes:
         repo_name_with_owner = node['nameWithOwner']
         repo_hash = hashlib.sha256(repo_name_with_owner.encode('utf-8')).hexdigest()
@@ -423,9 +469,27 @@ def cache_builder(nodes, comment_size=CACHE_COMMENT_LINES, force_cache=False):
             active_entries[repo_hash] = cached
         else:
             owner, repo_name = repo_name_with_owner.split('/', 1)
-            merged_for_save = {**prev_entries, **active_entries}
-            adds, dels, my_commits = fetch_repo_loc(owner, repo_name, merged_for_save, cache_comment)
+            dirty_jobs.append((repo_hash, total_commits, owner, repo_name))
+
+    try:
+        if len(dirty_jobs) == 1:
+            repo_hash, total_commits, owner, repo_name = dirty_jobs[0]
+            adds, dels, my_commits = fetch_repo_loc(owner, repo_name)
             active_entries[repo_hash] = (total_commits, my_commits, adds, dels)
+        elif len(dirty_jobs) > 1:
+            workers = min(MAX_LOC_WORKERS, len(dirty_jobs))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(_fetch_repo_loc_worker, owner, repo_name): (repo_hash, total_commits)
+                    for repo_hash, total_commits, owner, repo_name in dirty_jobs
+                }
+                for fut in concurrent.futures.as_completed(future_map):
+                    repo_hash, total_commits = future_map[fut]
+                    adds, dels, my_commits = fut.result()
+                    active_entries[repo_hash] = (total_commits, my_commits, adds, dels)
+    except Exception:
+        write_cache_file({**prev_entries, **active_entries}, cache_comment)
+        raise
 
     write_cache_file(active_entries, cache_comment)
 
@@ -1039,85 +1103,91 @@ def main():
     today_utc_date = datetime.datetime.now(datetime.timezone.utc).date()
     today_utc = today_utc_date.isoformat()
 
-    token = os.environ.get('ACCESS_TOKEN')
-    if args.local or not token:
-        created_str = stats_cfg.get('account_created', '2022-11-12')
-        created_dt = datetime.date.fromisoformat(created_str[:10])
-        age_str = elapsed_ymd(created_dt, today_utc_date)
-        snapshot = load_snapshot(config)
-        mode_note = 'local (preserved snapshot stats)'
-    else:
-        HEADERS = {'Authorization': f'bearer {token}'}
-        remote_fingerprint = fetch_remote_fingerprint()
-        prev_snapshot = load_snapshot(config) if SNAPSHOT_PATH.exists() else {}
-        if (
-            not args.force
-            and prev_snapshot.get('synced_at') == today_utc
-            and prev_snapshot.get('config_hash') == config_hash
-            and prev_snapshot.get('remote_fingerprint') == remote_fingerprint
-            and (BASE_DIR / 'dark_mode.svg').exists()
-            and (BASE_DIR / 'light_mode.svg').exists()
-            and README_PATH.exists()
-        ):
-            print(f"No updates detected ({sum(QUERY_COUNT.values())} GraphQL call) — skipping rebuild.")
-            return
+    try:
+        token = os.environ.get('ACCESS_TOKEN')
+        if args.local or not token:
+            created_str = stats_cfg.get('account_created', '2022-11-12')
+            created_dt = datetime.date.fromisoformat(created_str[:10])
+            age_str = elapsed_ymd(created_dt, today_utc_date)
+            snapshot = load_snapshot(config)
+            mode_note = 'local (preserved snapshot stats)'
+        else:
+            HEADERS = {'Authorization': f'bearer {token}'}
+            prev_snapshot = load_snapshot(config) if SNAPSHOT_PATH.exists() else {}
+            needs_local_rebuild = (
+                args.force
+                or not SNAPSHOT_PATH.exists()
+                or prev_snapshot.get('synced_at') != today_utc
+                or prev_snapshot.get('config_hash') != config_hash
+                or not (BASE_DIR / 'dark_mode.svg').exists()
+                or not (BASE_DIR / 'light_mode.svg').exists()
+                or not README_PATH.exists()
+            )
+            if not needs_local_rebuild:
+                remote_fingerprint = fetch_remote_fingerprint()
+                if prev_snapshot.get('remote_fingerprint') == remote_fingerprint:
+                    print(f"No updates detected ({sum(QUERY_COUNT.values())} GraphQL call) — skipping rebuild.")
+                    return
 
-        OWNER_ID, acc_date, all_nodes = fetch_user_and_repos()
-        created_dt = datetime.date.fromisoformat(acc_date[:10])
-        age_str = elapsed_ymd(created_dt, today_utc_date)
+            OWNER_ID, acc_date, all_nodes = fetch_user_and_repos()
+            remote_fingerprint = fingerprint_from_nodes(all_nodes)
+            created_dt = datetime.date.fromisoformat(acc_date[:10])
+            age_str = elapsed_ymd(created_dt, today_utc_date)
 
-        user_lower = USER_NAME.lower()
-        owner_nodes = [
-            n for n in all_nodes
-            if (n.get('owner') or {}).get('login', '').lower() == user_lower
-        ]
+            user_lower = USER_NAME.lower()
+            owner_nodes = [
+                n for n in all_nodes
+                if (n.get('owner') or {}).get('login', '').lower() == user_lower
+            ]
 
-        exclude_forks = bool(stats_cfg.get('exclude_forks', True))
-        exclude_profile_repo = bool(stats_cfg.get('exclude_profile_repo', True))
-        contributed_requires_commits = bool(stats_cfg.get('contributed_requires_commits', True))
+            exclude_forks = bool(stats_cfg.get('exclude_forks', True))
+            exclude_profile_repo = bool(stats_cfg.get('exclude_profile_repo', True))
+            contributed_requires_commits = bool(stats_cfg.get('contributed_requires_commits', True))
 
-        filtered_owner = [
-            n for n in owner_nodes
-            if not (exclude_forks and n['isFork'])
-            and not (exclude_profile_repo and n['name'].lower() == user_lower)
-        ]
-        filtered_contrib = [
-            n for n in all_nodes
-            if not (exclude_profile_repo and n['name'].lower() == user_lower)
-        ]
+            filtered_owner = [
+                n for n in owner_nodes
+                if not (exclude_forks and n['isFork'])
+                and not (exclude_profile_repo and n['name'].lower() == user_lower)
+            ]
+            filtered_contrib = [
+                n for n in all_nodes
+                if not (exclude_profile_repo and n['name'].lower() == user_lower)
+            ]
 
-        commits, loc_add, loc_del, loc_total, contributed_with_commits = cache_builder(
-            filtered_contrib, CACHE_COMMENT_LINES
+            commits, loc_add, loc_del, loc_total, contributed_with_commits = cache_builder(
+                filtered_contrib, CACHE_COMMENT_LINES
+            )
+            contrib_count = contributed_with_commits if contributed_requires_commits else len(filtered_contrib)
+            languages = aggregate_languages(filtered_owner, int(stats_cfg.get('max_languages', 4)))
+            public_repos = build_public_repos(config, owner_nodes)
+
+            snapshot = {
+                'repos': len(filtered_owner),
+                'contrib': contrib_count,
+                'stars': sum(int(n.get('stargazerCount', 0)) for n in filtered_owner),
+                'commits': commits,
+                'loc_add': loc_add,
+                'loc_del': loc_del,
+                'loc_total': loc_total,
+                'languages': languages,
+                'public_repos': public_repos,
+                'synced_at': today_utc,
+                'config_hash': config_hash,
+                'remote_fingerprint': remote_fingerprint,
+            }
+            save_snapshot(snapshot)
+            mode_note = f"live GitHub GraphQL ({sum(QUERY_COUNT.values())} API calls)"
+
+        (BASE_DIR / 'dark_mode.svg').write_text(
+            render_svg(config, ascii_lines, 'dark', age_str, snapshot), encoding='utf-8', newline='\n'
         )
-        contrib_count = contributed_with_commits if contributed_requires_commits else len(filtered_contrib)
-        languages = aggregate_languages(filtered_owner, int(stats_cfg.get('max_languages', 4)))
-        public_repos = build_public_repos(config, owner_nodes)
-
-        snapshot = {
-            'repos': len(filtered_owner),
-            'contrib': contrib_count,
-            'stars': sum(int(n.get('stargazerCount', 0)) for n in filtered_owner),
-            'commits': commits,
-            'loc_add': loc_add,
-            'loc_del': loc_del,
-            'loc_total': loc_total,
-            'languages': languages,
-            'public_repos': public_repos,
-            'synced_at': today_utc,
-            'config_hash': config_hash,
-            'remote_fingerprint': remote_fingerprint,
-        }
-        save_snapshot(snapshot)
-        mode_note = f"live GitHub GraphQL ({sum(QUERY_COUNT.values())} API calls)"
-
-    (BASE_DIR / 'dark_mode.svg').write_text(
-        render_svg(config, ascii_lines, 'dark', age_str, snapshot), encoding='utf-8', newline='\n'
-    )
-    (BASE_DIR / 'light_mode.svg').write_text(
-        render_svg(config, ascii_lines, 'light', age_str, snapshot), encoding='utf-8', newline='\n'
-    )
-    README_PATH.write_text(render_readme(config, snapshot), encoding='utf-8', newline='\n')
-    print(f'Rebuilt dark_mode.svg, light_mode.svg, and README.md [{mode_note}]')
+        (BASE_DIR / 'light_mode.svg').write_text(
+            render_svg(config, ascii_lines, 'light', age_str, snapshot), encoding='utf-8', newline='\n'
+        )
+        README_PATH.write_text(render_readme(config, snapshot), encoding='utf-8', newline='\n')
+        print(f'Rebuilt dark_mode.svg, light_mode.svg, and README.md [{mode_note}]')
+    finally:
+        _reset_https_conn()
 
 
 if __name__ == '__main__':
