@@ -535,22 +535,26 @@ def compute_line_width(left_title, left_rows, right_title, right_rows, stats_tit
     return needed
 
 
-def render_ascii_line(line, row_idx, accent_enabled):
-    if not accent_enabled or row_idx not in WINDOW_ACCENT_SPANS:
-        return escape(line)
-    spans = WINDOW_ACCENT_SPANS[row_idx]
-    parts = []
-    pos = 0
-    for start, end in spans:
-        if start > pos:
-            parts.append(escape(line[pos:start]))
-        seg = line[start:end]
-        if seg:
-            parts.append(f'<tspan class="accent">{escape(seg)}</tspan>')
-        pos = end
-    if pos < len(line):
-        parts.append(escape(line[pos:]))
-    return ''.join(parts)
+def split_ascii_accent(ascii_lines, accent_enabled):
+    """Split ASCII art into monochrome base lines and accent-only window frame lines."""
+    if not accent_enabled:
+        return ascii_lines, []
+    base_lines = []
+    accent_lines = []
+    for row_idx, line in enumerate(ascii_lines):
+        if row_idx not in WINDOW_ACCENT_SPANS:
+            base_lines.append(line)
+            accent_lines.append('')
+            continue
+        base_chars = list(line)
+        accent_chars = [' '] * len(line)
+        for start, end in WINDOW_ACCENT_SPANS[row_idx]:
+            for col in range(start, min(end, len(line))):
+                accent_chars[col] = line[col]
+                base_chars[col] = ' '
+        base_lines.append(''.join(base_chars))
+        accent_lines.append(''.join(accent_chars).rstrip())
+    return base_lines, accent_lines
 
 
 def render_svg(config, ascii_lines, mode, age_str, snapshot):
@@ -622,12 +626,18 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             f'</text>'
         )
 
-    ascii_tspans = '\n'.join(
-        f'<tspan x="{ascii_x}" y="{ascii_top + i * ascii_lh}">{render_ascii_line(line, i, accent_enabled)}</tspan>'
-        for i, line in enumerate(ascii_lines)
+    base_ascii_lines, accent_ascii_lines = split_ascii_accent(ascii_lines, accent_enabled)
+    ascii_base_tspans = '\n'.join(
+        f'<tspan x="{ascii_x}" y="{ascii_top + i * ascii_lh}">{escape(line)}</tspan>'
+        for i, line in enumerate(base_ascii_lines)
+    )
+    ascii_accent_tspans = '\n'.join(
+        f'<tspan x="{ascii_x}" y="{ascii_top + i * ascii_lh}">{escape(line)}</tspan>'
+        for i, line in enumerate(accent_ascii_lines)
+        if line
     )
 
-    left_xml = [header_line(lx, body_top_y, left_title, delay_ms=80)]
+    left_xml = [header_line(lx, body_top_y, left_title, delay_ms=40)]
     for idx, (key, val) in enumerate(left_rows, start=1):
         y = body_top_y + idx * row_lh
         is_uptime = key.lower() == 'uptime'
@@ -637,16 +647,16 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
                 y,
                 key,
                 val,
-                delay_ms=80 + idx * 35,
+                delay_ms=40 + idx * 25,
                 val_id='age_data' if is_uptime else None,
                 dots_id='age_data_dots' if is_uptime else None,
             )
         )
 
-    right_xml = [header_line(rx, body_top_y, right_title, delay_ms=110)]
+    right_xml = [header_line(rx, body_top_y, right_title, delay_ms=60)]
     for idx, (key, val) in enumerate(right_rows, start=1):
         y = body_top_y + idx * row_lh
-        right_xml.append(kv_line(rx, y, key, val, delay_ms=110 + idx * 35))
+        right_xml.append(kv_line(rx, y, key, val, delay_ms=60 + idx * 25))
 
     repo_str = fmt_int(snapshot['repos'])
     contrib_str = fmt_int(snapshot['contrib'])
@@ -660,10 +670,10 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     star_dots = make_dots(line_width - (33 + len(repo_dots) + len(repo_str) + len(contrib_str) + len(star_str)))
     loc_dots = make_dots(line_width - (27 + len(loc_str) + len(add_str) + len(del_str)))
 
-    stats_base_delay = 110 + (len(right_rows) + 1) * 35
+    stats_base_delay = 60 + (len(right_rows) + 1) * 25
     right_xml.append(header_line(rx, stats_y, stats_title, delay_ms=stats_base_delay))
     right_xml.append(
-        f'<text x="{rx}" y="{stats_y + row_lh}" fill="{theme["fg"]}"{row_attrs(stats_base_delay + 35)}>'
+        f'<text x="{rx}" y="{stats_y + row_lh}" fill="{theme["fg"]}"{row_attrs(stats_base_delay + 25)}>'
         f'<tspan class="cc">. </tspan>'
         f'<tspan class="key">Repos</tspan>:<tspan class="cc" id="repo_data_dots">{repo_dots}</tspan>'
         f'<tspan class="value" id="repo_data">{repo_str}</tspan> '
@@ -678,13 +688,13 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             stats_y + row_lh * 2,
             'Commits',
             commit_str,
-            delay_ms=stats_base_delay + 70,
+            delay_ms=stats_base_delay + 50,
             val_id='commit_data',
             dots_id='commit_data_dots',
         )
     )
     right_xml.append(
-        f'<text x="{rx}" y="{stats_y + row_lh * 3}" fill="{theme["fg"]}"{row_attrs(stats_base_delay + 105)}>'
+        f'<text x="{rx}" y="{stats_y + row_lh * 3}" fill="{theme["fg"]}"{row_attrs(stats_base_delay + 75)}>'
         f'<tspan class="cc">. </tspan>'
         f'<tspan class="key">Lines of Code</tspan>:<tspan class="cc" id="loc_data_dots">{loc_dots}</tspan>'
         f'<tspan class="value" id="loc_data">{loc_str}</tspan> '
@@ -742,7 +752,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             swatches = theme.get('palette', [])
             swatch_y = footer_div_y + 13
             for i, col in enumerate(swatches):
-                sw_anim = f' class="swatch" style="animation-delay: {520 + i * 35}ms;"' if animations_enabled else ''
+                sw_anim = f' class="swatch" style="animation-delay: {i * 180}ms;"' if animations_enabled else ''
                 parts.append(
                     f'<rect x="{margin_x + i * 24}" y="{swatch_y}" width="18" height="10" rx="2.5" fill="{escape(col)}"{sw_anim}/>'
                 )
@@ -755,28 +765,54 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
 
     anim_css = ''
     cursor_xml = ''
+    scanline_defs = ''
+    scanline_xml = ''
     if animations_enabled:
+        scan_travel = (divider_y - titlebar_h) + 56
         anim_css = (
             "@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }\n"
             "@keyframes slideIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }\n"
             "@keyframes cursorBlink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }\n"
-            "@keyframes windowPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.62; } }\n"
+            "@keyframes windowPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }\n"
             "@keyframes barGrow { from { transform: scaleX(0); } to { transform: scaleX(1); } }\n"
-            ".anim-ascii { animation: fadeIn 0.65s ease-out both; }\n"
-            ".accent { animation: windowPulse 4.2s ease-in-out 0.8s infinite; }\n"
-            ".row { animation: slideIn 0.42s ease-out both; }\n"
-            ".anim-bar { transform-box: fill-box; transform-origin: 0% 50%; animation: barGrow 0.85s cubic-bezier(0.22, 1, 0.36, 1) 0.52s both; }\n"
-            ".anim-legend { animation: fadeIn 0.45s ease-out 0.72s both; }\n"
-            ".swatch { animation: fadeIn 0.35s ease-out both; }\n"
-            f".cursor {{ fill: {theme['accent']}; animation: cursorBlink 1.1s steps(1) infinite; }}\n"
-            "@media (prefers-reduced-motion: reduce) {\n"
-            "  .anim-ascii, .accent, .row, .anim-bar, .anim-legend, .swatch, .cursor { animation: none !important; opacity: 1 !important; transform: none !important; }\n"
-            "}\n"
+            "@keyframes swatchWave { 0%, 100% { opacity: 1; } 50% { opacity: 0.38; } }\n"
+            f"@keyframes scanSweep {{ 0% {{ transform: translateY(-48px); opacity: 0; }} 12% {{ opacity: 0.9; }} 85% {{ opacity: 0.9; }} 100% {{ transform: translateY({scan_travel}px); opacity: 0; }} }}\n"
+            ".anim-ascii { animation: fadeIn 0.45s ease-out both; }\n"
+            ".accent-layer { animation: windowPulse 3.2s ease-in-out infinite; }\n"
+            ".scanline { animation: scanSweep 5.0s linear infinite; }\n"
+            ".row { animation: slideIn 0.35s ease-out both; }\n"
+            ".anim-bar { transform-box: fill-box; transform-origin: 0% 50%; animation: barGrow 0.7s cubic-bezier(0.22, 1, 0.36, 1) 0.28s both; }\n"
+            ".anim-legend { animation: fadeIn 0.35s ease-out 0.42s both; }\n"
+            ".swatch { animation: swatchWave 3.2s ease-in-out infinite; }\n"
+            f".cursor {{ fill: {theme['accent']}; animation: cursorBlink 1.0s steps(1) infinite; }}\n"
         )
         cursor_x = svg_width // 2 + int(round(len(window_title) * 3.85)) + 5
         cursor_xml = f'<rect x="{cursor_x}" y="11" width="7" height="12" rx="1.5" class="cursor"/>\n'
+        scan_opacity = '0.13' if mode == 'dark' else '0.10'
+        scanline_defs = (
+            f'<clipPath id="asciiClip"><rect x="0" y="{titlebar_h}" width="{svg_width}" height="{divider_y - titlebar_h}"/></clipPath>\n'
+            '<linearGradient id="scanGrad" x1="0" y1="0" x2="0" y2="1">\n'
+            f'  <stop offset="0%" stop-color="{theme["accent"]}" stop-opacity="0"/>\n'
+            f'  <stop offset="50%" stop-color="{theme["accent"]}" stop-opacity="{scan_opacity}"/>\n'
+            f'  <stop offset="100%" stop-color="{theme["accent"]}" stop-opacity="0"/>\n'
+            '</linearGradient>\n'
+        )
+        scanline_xml = (
+            '<g clip-path="url(#asciiClip)">\n'
+            f'<rect x="0" y="{titlebar_h}" width="{svg_width}" height="44" fill="url(#scanGrad)" class="scanline"/>\n'
+            '</g>\n'
+        )
 
     ascii_g_attr = ' class="anim-ascii"' if animations_enabled else ''
+    accent_layer_xml = ''
+    if ascii_accent_tspans:
+        accent_cls = 'ascii accent-layer' if animations_enabled else 'ascii'
+        accent_layer_xml = (
+            f'<text x="{ascii_x}" y="{ascii_top}" fill="{theme["accent"]}" class="{accent_cls}">\n'
+            f"{ascii_accent_tspans}\n"
+            "</text>\n"
+        )
+
     svg = (
         "<?xml version='1.0' encoding='UTF-8'?>\n"
         f'<svg xmlns="http://www.w3.org/2000/svg" font-family="ConsolasFallback,Consolas,monospace" width="{svg_width}px" height="{svg_height}px" font-size="15px">\n'
@@ -804,7 +840,8 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         + "</style>\n"
         "<defs>\n"
         f'<clipPath id="cardClip"><rect width="{svg_width}px" height="{svg_height}px" rx="15"/></clipPath>\n'
-        "</defs>\n"
+        + scanline_defs
+        + "</defs>\n"
         '<g clip-path="url(#cardClip)">\n'
         f'<rect width="{svg_width}px" height="{svg_height}px" fill="{theme["bg"]}"/>\n'
         f'<rect width="{svg_width}px" height="{titlebar_h}px" fill="{theme["titlebar_bg"]}"/>\n'
@@ -814,11 +851,13 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         '<circle cx="58" cy="17" r="5.5" fill="#27c93f"/>\n'
         f'<text x="{svg_width // 2}" y="21" text-anchor="middle" class="titlebar">{escape(window_title)}</text>\n'
         + cursor_xml
+        + scanline_xml
         + f'<g{ascii_g_attr}>\n'
         f'<text x="{ascii_x}" y="{ascii_top}" fill="{theme["fg"]}" class="ascii">\n'
-        f"{ascii_tspans}\n"
+        f"{ascii_base_tspans}\n"
         "</text>\n"
-        "</g>\n"
+        + accent_layer_xml
+        + "</g>\n"
         f'<line x1="{margin_x}" y1="{divider_y}" x2="{svg_width - margin_x}" y2="{divider_y}" stroke="{theme["divider"]}" stroke-width="1"/>\n'
         + '\n'.join(left_xml) + "\n"
         + '\n'.join(right_xml) + "\n"
