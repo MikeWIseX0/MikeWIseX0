@@ -281,9 +281,10 @@ def cache_builder(nodes, comment_size=4, force_cache=False):
         f.writelines(data)
 
     commits = sum(int(line.split()[2]) for line in data)
+    contributed_with_commits = sum(1 for line in data if int(line.split()[2]) > 0)
     loc_add = sum(int(line.split()[3]) for line in data)
     loc_del = sum(int(line.split()[4]) for line in data)
-    return commits, loc_add, loc_del, loc_add - loc_del
+    return commits, loc_add, loc_del, loc_add - loc_del, contributed_with_commits
 
 
 def flush_cache(nodes, filename, comment_size):
@@ -333,11 +334,14 @@ def build_watched_status(config, owner_nodes):
     watcher_cfg = config.get('repo_watcher', {})
     by_name = {node['name'].lower(): node for node in owner_nodes}
     profile_repo_lower = USER_NAME.lower()
+    ignored = {name.lower() for name in watcher_cfg.get('ignore_repos', [])}
 
     entries = []
     seen = set()
     for item in watcher_cfg.get('watched_repos', []):
         repo_key = item['repo'].lower()
+        if repo_key in ignored:
+            continue
         seen.add(repo_key)
         display_name = item.get('display_name') or item['repo']
         fallback_summary = item.get('fallback_summary', '')
@@ -375,6 +379,7 @@ def build_watched_status(config, owner_nodes):
             if not n['isPrivate']
             and not n['isFork']
             and n['name'].lower() not in seen
+            and n['name'].lower() not in ignored
             and n['name'].lower() != profile_repo_lower
         ]
         public_originals.sort(key=lambda n: n.get('stargazerCount', 0), reverse=True)
@@ -426,11 +431,16 @@ def load_snapshot(config):
     try:
         saved = json.loads(SNAPSHOT_PATH.read_text(encoding='utf-8'))
         merged = {**defaults, **saved}
-        # Always reflect profile.json's current watched_repos list when editing locally
+        # Always reflect profile.json's current watched_repos and ignore_repos when editing locally
+        ignored = {name.lower() for name in config.get('repo_watcher', {}).get('ignore_repos', [])}
         saved_by_name = {w['display_name'].lower(): w for w in saved.get('watched_repos', [])}
         updated_watched = []
         for item in config.get('repo_watcher', {}).get('watched_repos', []):
+            if item['repo'].lower() in ignored:
+                continue
             dname = item.get('display_name') or item['repo']
+            if dname.lower() in ignored:
+                continue
             prev = saved_by_name.get(dname.lower())
             if prev:
                 updated_watched.append({
@@ -453,7 +463,11 @@ def load_snapshot(config):
         if config.get('repo_watcher', {}).get('auto_discover_public', False):
             configured_names = {w['display_name'].lower() for w in updated_watched}
             for prev in saved.get('watched_repos', []):
-                if prev.get('discovered') and prev['display_name'].lower() not in configured_names:
+                if (
+                    prev.get('discovered')
+                    and prev['display_name'].lower() not in configured_names
+                    and prev['display_name'].lower() not in ignored
+                ):
                     updated_watched.append(prev)
         merged['watched_repos'] = updated_watched
         return merged
@@ -823,15 +837,28 @@ def main():
         contrib_nodes = fetch_repos_metadata(['OWNER', 'COLLABORATOR', 'ORGANIZATION_MEMBER'], 'contrib_repos_query')
 
         exclude_forks = bool(stats_cfg.get('exclude_forks', True))
-        filtered_owner = [n for n in owner_nodes if not (exclude_forks and n['isFork'])]
+        exclude_profile_repo = bool(stats_cfg.get('exclude_profile_repo', True))
+        contributed_requires_commits = bool(stats_cfg.get('contributed_requires_commits', True))
+        profile_repo_lower = USER_NAME.lower()
 
-        commits, loc_add, loc_del, loc_total = cache_builder(contrib_nodes, 4)
+        filtered_owner = [
+            n for n in owner_nodes
+            if not (exclude_forks and n['isFork'])
+            and not (exclude_profile_repo and n['name'].lower() == profile_repo_lower)
+        ]
+        filtered_contrib = [
+            n for n in contrib_nodes
+            if not (exclude_profile_repo and n['name'].lower() == profile_repo_lower)
+        ]
+
+        commits, loc_add, loc_del, loc_total, contributed_with_commits = cache_builder(filtered_contrib, 4)
+        contrib_count = contributed_with_commits if contributed_requires_commits else len(filtered_contrib)
         languages = aggregate_languages(filtered_owner, int(stats_cfg.get('max_languages', 4)))
         watched_repos = build_watched_status(config, owner_nodes)
 
         snapshot = {
             'repos': len(filtered_owner),
-            'contrib': len(contrib_nodes),
+            'contrib': contrib_count,
             'stars': sum(n.get('stargazerCount', 0) for n in filtered_owner),
             'commits': commits,
             'loc_add': loc_add,

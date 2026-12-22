@@ -26,6 +26,7 @@
   "repo_watcher": {
     "auto_discover_public": true,
     "show_readme_links": true,
+    "ignore_repos": [],
     "watched_repos": [
       {
         "repo": "reddautomate",
@@ -45,6 +46,8 @@
     "title": "- GitHub Stats",
     "account_created": "2022-11-12",
     "exclude_forks": true,
+    "exclude_profile_repo": true,
+    "contributed_requires_commits": true,
     "show_languages": true,
     "max_languages": 4,
     "fallback_languages": [
