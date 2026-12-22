@@ -4,6 +4,8 @@ import datetime
 import hashlib
 import json
 import os
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -14,6 +16,7 @@ README_PATH = Path('README.md')
 SNAPSHOT_PATH = Path('cache/stats_snapshot.json')
 MIN_LINE_WIDTH = 54
 QUERY_COUNT = {
+    'fingerprint_query': 0,
     'user_getter': 0,
     'owner_repos_query': 0,
     'contrib_repos_query': 0,
@@ -60,20 +63,100 @@ def query_count(func_id):
     QUERY_COUNT[func_id] += 1
 
 
-def simple_request(func_name, query, variables):
-    import requests
-    response = requests.post(
+def graphql_post(func_name, query, variables, raise_on_error=True):
+    """Send a GitHub GraphQL request using Python stdlib urllib (zero dependencies)."""
+    body = json.dumps({'query': query, 'variables': variables}).encode('utf-8')
+    req = urllib.request.Request(
         'https://api.github.com/graphql',
-        json={'query': query, 'variables': variables},
-        headers=HEADERS,
-        timeout=30,
+        data=body,
+        headers={
+            **HEADERS,
+            'Content-Type': 'application/json',
+            'User-Agent': f'{USER_NAME}-profile-builder',
+        },
+        method='POST',
     )
-    if response.status_code == 200:
-        payload = response.json()
-        if 'errors' in payload:
-            raise RuntimeError(f"{func_name} GraphQL errors: {payload['errors']}")
-        return response
-    raise RuntimeError(f"{func_name} failed with {response.status_code}: {response.text}")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            status = resp.status
+            raw = resp.read().decode('utf-8')
+    except urllib.error.HTTPError as err:
+        status = err.code
+        raw = err.read().decode('utf-8', errors='replace')
+        if not raise_on_error:
+            return status, raw
+        raise RuntimeError(f"{func_name} failed with {status}: {raw}") from err
+
+    payload = json.loads(raw)
+    if 'errors' in payload:
+        if not raise_on_error:
+            return status, payload
+        raise RuntimeError(f"{func_name} GraphQL errors: {payload['errors']}")
+    return status, payload
+
+
+def simple_request(func_name, query, variables):
+    _, payload = graphql_post(func_name, query, variables, raise_on_error=True)
+    return payload
+
+
+def compute_config_hash():
+    """Hash profile.json and ascii_art.txt to detect local configuration edits."""
+    h = hashlib.sha256()
+    h.update(CONFIG_PATH.read_bytes())
+    h.update(b'\0')
+    h.update(ASCII_PATH.read_bytes())
+    return h.hexdigest()
+
+
+def fetch_remote_fingerprint(cursor=None, rows=None):
+    """1-call lightweight check across all accessible repos to detect any remote change."""
+    if rows is None:
+        rows = []
+    query_count('fingerprint_query')
+    query = '''
+    query ($login: String!, $cursor: String) {
+        user(login: $login) {
+            repositories(
+                first: 100
+                after: $cursor
+                ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]
+            ) {
+                edges {
+                    node {
+                        nameWithOwner
+                        isPrivate
+                        isFork
+                        stargazerCount
+                        pushedAt
+                        updatedAt
+                        description
+                    }
+                }
+                pageInfo {
+                    endCursor
+                    hasNextPage
+                }
+            }
+        }
+    }'''
+    payload = simple_request('fingerprint_query', query, {'login': USER_NAME, 'cursor': cursor})
+    repos = payload['data']['user']['repositories']
+    for edge in repos['edges']:
+        n = edge['node']
+        rows.append((
+            n['nameWithOwner'],
+            bool(n['isPrivate']),
+            bool(n['isFork']),
+            int(n.get('stargazerCount', 0)),
+            n.get('pushedAt') or '',
+            n.get('updatedAt') or '',
+            n.get('description') or '',
+        ))
+    if repos['pageInfo']['hasNextPage']:
+        return fetch_remote_fingerprint(repos['pageInfo']['endCursor'], rows)
+    rows.sort()
+    return hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
 def user_getter(username):
@@ -85,8 +168,8 @@ def user_getter(username):
             createdAt
         }
     }'''
-    response = simple_request(user_getter.__name__, query, {'login': username})
-    user = response.json()['data']['user']
+    payload = simple_request(user_getter.__name__, query, {'login': username})
+    user = payload['data']['user']
     return {'id': user['id']}, user['createdAt']
 
 
@@ -143,8 +226,8 @@ def fetch_repos_metadata(owner_affiliation, query_key, cursor=None, nodes=None):
         }
     }'''
     variables = {'owner_affiliation': owner_affiliation, 'login': USER_NAME, 'cursor': cursor}
-    response = simple_request(query_key, query, variables)
-    repos = response.json()['data']['user']['repositories']
+    payload = simple_request(query_key, query, variables)
+    repos = payload['data']['user']['repositories']
     nodes = nodes + [edge['node'] for edge in repos['edges']]
     if repos['pageInfo']['hasNextPage']:
         return fetch_repos_metadata(owner_affiliation, query_key, repos['pageInfo']['endCursor'], nodes)
@@ -152,7 +235,6 @@ def fetch_repos_metadata(owner_affiliation, query_key, cursor=None, nodes=None):
 
 
 def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, deletion_total=0, my_commits=0, cursor=None):
-    import requests
     query_count('recursive_loc')
     query = '''
     query ($repo_name: String!, $owner: String!, $cursor: String) {
@@ -183,14 +265,9 @@ def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, delet
         }
     }'''
     variables = {'repo_name': repo_name, 'owner': owner, 'cursor': cursor}
-    response = requests.post(
-        'https://api.github.com/graphql',
-        json={'query': query, 'variables': variables},
-        headers=HEADERS,
-        timeout=30,
-    )
-    if response.status_code == 200:
-        branch_ref = response.json()['data']['repository']['defaultBranchRef']
+    status, payload = graphql_post('recursive_loc', query, variables, raise_on_error=False)
+    if status == 200 and isinstance(payload, dict) and 'errors' not in payload:
+        branch_ref = payload['data']['repository']['defaultBranchRef']
         if branch_ref is None:
             return 0, 0, 0
         return loc_counter_one_repo(
@@ -204,9 +281,9 @@ def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, delet
             my_commits,
         )
     force_close_file(data, cache_comment)
-    if response.status_code == 403:
+    if status == 403:
         raise RuntimeError('GitHub secondary rate limit hit while fetching commit history.')
-    raise RuntimeError(f"recursive_loc failed with {response.status_code}: {response.text}")
+    raise RuntimeError(f"recursive_loc failed with {status}: {payload}")
 
 
 def loc_counter_one_repo(owner, repo_name, data, cache_comment, history, addition_total, deletion_total, my_commits):
@@ -889,12 +966,19 @@ def main():
         action='store_true',
         help='Rebuild locally from profile.json + ascii_art.txt without calling GitHub API.',
     )
+    parser.add_argument(
+        '--force',
+        action='store_true',
+        help='Bypass change-detection short-circuit and force a full rebuild.',
+    )
     args = parser.parse_args()
 
     config = json.loads(CONFIG_PATH.read_text(encoding='utf-8'))
     ascii_lines = ASCII_PATH.read_text(encoding='utf-8').splitlines()
     USER_NAME = os.environ.get('USER_NAME') or config.get('username', 'MikeWIseX0')
     stats_cfg = config['stats_section']
+    config_hash = compute_config_hash()
+    today_utc = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
 
     token = os.environ.get('ACCESS_TOKEN')
     if args.local or not token:
@@ -904,7 +988,21 @@ def main():
         snapshot = load_snapshot(config)
         mode_note = 'local (preserved snapshot stats)'
     else:
-        HEADERS = {'authorization': f'bearer {token}'}
+        HEADERS = {'Authorization': f'bearer {token}'}
+        remote_fingerprint = fetch_remote_fingerprint()
+        prev_snapshot = load_snapshot(config) if SNAPSHOT_PATH.exists() else {}
+        if (
+            not args.force
+            and prev_snapshot.get('synced_at') == today_utc
+            and prev_snapshot.get('config_hash') == config_hash
+            and prev_snapshot.get('remote_fingerprint') == remote_fingerprint
+            and Path('dark_mode.svg').exists()
+            and Path('light_mode.svg').exists()
+            and README_PATH.exists()
+        ):
+            print(f"No updates detected ({sum(QUERY_COUNT.values())} GraphQL call) — skipping rebuild.")
+            return
+
         user_data, acc_date = user_getter(USER_NAME)
         OWNER_ID = user_data
         created_dt = datetime.date.fromisoformat(acc_date[:10])
@@ -943,7 +1041,9 @@ def main():
             'loc_total': loc_total,
             'languages': languages,
             'public_repos': public_repos,
-            'synced_at': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d'),
+            'synced_at': today_utc,
+            'config_hash': config_hash,
+            'remote_fingerprint': remote_fingerprint,
         }
         save_snapshot(snapshot)
         mode_note = f"live GitHub GraphQL ({sum(QUERY_COUNT.values())} API calls)"
