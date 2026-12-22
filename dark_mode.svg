@@ -10,7 +10,6 @@ size-adjust: 109%;
 }
 .ascii {font-size: 10px;}
 .titlebar {font-size: 12.5px; fill: #8b949e;}
-.accent {fill: #79c0ff;}
 .key {fill: #ffa657;}
 .value {fill: #a5d6ff;}
 .stat {font-weight: 600;}
@@ -19,14 +18,12 @@ size-adjust: 109%;
 .cc {fill: #424a57;}
 .legend {font-size: 12.5px; fill: #c9d1d9;}
 .muted {fill: #8b949e;}
-.footer {font-size: 12px; fill: #8b949e;}
 text, tspan {white-space: pre;}
 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes slideIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes cursorBlink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }
 @keyframes windowPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.48; } }
 @keyframes barGrow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
-@keyframes swatchWave { 0%, 100% { opacity: 1; } 50% { opacity: 0.38; } }
 @keyframes scanSweep { 0% { transform: translateY(-52px); opacity: 0; } 8% { opacity: 0.9; } 90% { opacity: 0.9; } 100% { transform: translateY(655px); opacity: 0; } }
 .anim-ascii { animation: fadeIn 0.45s ease-out both; }
 .accent-layer { animation: windowPulse 3.2s ease-in-out infinite; }
@@ -34,7 +31,6 @@ text, tspan {white-space: pre;}
 .row { animation: slideIn 0.35s ease-out both; }
 .anim-bar { transform-box: fill-box; transform-origin: 0% 50%; animation: barGrow 0.7s cubic-bezier(0.22, 1, 0.36, 1) 0.28s both; }
 .anim-legend { animation: fadeIn 0.35s ease-out 0.42s both; }
-.swatch { animation: swatchWave 3.2s ease-in-out infinite; }
 .cursor { fill: #79c0ff; animation: cursorBlink 1.0s steps(1) infinite; }
 </style>
 <defs>
@@ -115,7 +111,7 @@ text, tspan {white-space: pre;}
 <line x1="550" y1="349" x2="550" y2="609" stroke="#30363d" stroke-width="1" stroke-opacity="0.55"/>
 <text x="34" y="361" fill="#c9d1d9" class="row" style="animation-delay: 40ms;">mikewise@github -——————————————————————————————————-—-</text>
 <text x="34" y="383" fill="#c9d1d9" class="row" style="animation-delay: 65ms;"><tspan class="cc">. </tspan><tspan class="key">OS</tspan>:<tspan class="cc"> ..................... </tspan><tspan class="value">Windows 11, Linux (Debian)</tspan></text>
-<text x="34" y="405" fill="#c9d1d9" class="row" style="animation-delay: 90ms;"><tspan class="cc">. </tspan><tspan class="key">Uptime</tspan>:<tspan class="cc" id="age_data_dots"> .................. </tspan><tspan class="value" id="age_data">4 years, 1 month, 10 days</tspan></text>
+<text x="34" y="405" fill="#c9d1d9" class="row" style="animation-delay: 90ms;"><tspan class="cc">. </tspan><tspan class="key">Uptime</tspan>:<tspan class="cc"> .................. </tspan><tspan class="value">4 years, 1 month, 10 days</tspan></text>
 <text x="34" y="427" fill="#c9d1d9" class="row" style="animation-delay: 115ms;"><tspan class="cc">. </tspan><tspan class="key">Host</tspan>:<tspan class="cc"> ......................................... </tspan><tspan class="value">Iraq</tspan></text>
 <text x="34" y="449" fill="#c9d1d9" class="row" style="animation-delay: 140ms;"><tspan class="cc">. </tspan><tspan class="key">Role</tspan>:<tspan class="cc"> ............. </tspan><tspan class="value">AI-Assisted Builder (Vibecoding)</tspan></text>
 <text x="34" y="471" fill="#c9d1d9" class="row" style="animation-delay: 165ms;"><tspan class="cc">. </tspan><tspan class="key">IDE</tspan>:<tspan class="cc"> ................ </tspan><tspan class="value">Antigravity, Codex, AgentsRoom</tspan></text>
@@ -129,9 +125,9 @@ text, tspan {white-space: pre;}
 <text x="580" y="427" fill="#c9d1d9" class="row" style="animation-delay: 135ms;"><tspan class="cc">. </tspan><tspan class="key">Latest</tspan>:<tspan class="cc"> ....... </tspan><tspan class="value">reddautomate (an automation script…)</tspan></text>
 <text x="580" y="449" fill="#c9d1d9" class="row" style="animation-delay: 160ms;"><tspan class="cc">. </tspan><tspan class="key">Upcoming</tspan>:<tspan class="cc"> ....... </tspan><tspan class="value">WispPDF (Pure Rust PDF compressor)</tspan></text>
 <text x="580" y="493" fill="#c9d1d9" class="row" style="animation-delay: 185ms;">- GitHub Stats -———————————————————————————————————-—-</text>
-<text x="580" y="515" fill="#c9d1d9" class="row" style="animation-delay: 210ms;"><tspan class="cc">. </tspan><tspan class="key">Repos</tspan>:<tspan class="cc" id="repo_data_dots"> ... </tspan><tspan class="value stat" id="repo_data">6</tspan> {<tspan class="key">Contributed</tspan>: <tspan class="value stat" id="contrib_data">9</tspan>} | <tspan class="key">Stars</tspan>:<tspan class="cc" id="star_data_dots"> ........... </tspan><tspan class="value stat" id="star_data">1</tspan></text>
-<text x="580" y="537" fill="#c9d1d9" class="row" style="animation-delay: 235ms;"><tspan class="cc">. </tspan><tspan class="key">Commits</tspan>:<tspan class="cc" id="commit_data_dots"> ....................................... </tspan><tspan class="value stat" id="commit_data">903</tspan></text>
-<text x="580" y="559" fill="#c9d1d9" class="row" style="animation-delay: 260ms;"><tspan class="cc">. </tspan><tspan class="key">Lines of Code</tspan>:<tspan class="cc" id="loc_data_dots"> .... </tspan><tspan class="value stat" id="loc_data">614,628</tspan> ( <tspan class="addColor stat" id="loc_add">952,083</tspan><tspan class="addColor stat">++</tspan>, <tspan class="delColor stat" id="loc_del">337,455</tspan><tspan class="delColor stat">--</tspan> )</text>
+<text x="580" y="515" fill="#c9d1d9" class="row" style="animation-delay: 210ms;"><tspan class="cc">. </tspan><tspan class="key">Repos</tspan>:<tspan class="cc"> ... </tspan><tspan class="value stat">6</tspan> {<tspan class="key">Contributed</tspan>: <tspan class="value stat">9</tspan>} | <tspan class="key">Stars</tspan>:<tspan class="cc"> ........... </tspan><tspan class="value stat">1</tspan></text>
+<text x="580" y="537" fill="#c9d1d9" class="row" style="animation-delay: 235ms;"><tspan class="cc">. </tspan><tspan class="key">Commits</tspan>:<tspan class="cc"> ....................................... </tspan><tspan class="value stat">903</tspan></text>
+<text x="580" y="559" fill="#c9d1d9" class="row" style="animation-delay: 260ms;"><tspan class="cc">. </tspan><tspan class="key">Lines of Code</tspan>:<tspan class="cc"> .... </tspan><tspan class="value stat">614,628</tspan> ( <tspan class="addColor stat">952,083</tspan><tspan class="addColor stat">++</tspan>, <tspan class="delColor stat">337,455</tspan><tspan class="delColor stat">--</tspan> )</text>
 <clipPath id="langBarClip"><rect x="580" y="573" width="486" height="8" rx="4"/></clipPath>
 <g clip-path="url(#langBarClip)">
 <g class="anim-bar">
