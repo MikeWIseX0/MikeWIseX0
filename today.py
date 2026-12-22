@@ -4,6 +4,7 @@ import datetime
 import hashlib
 import json
 import os
+import sys
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -12,15 +13,15 @@ from xml.sax.saxutils import escape
 
 CONFIG_PATH = Path('profile.json')
 ASCII_PATH = Path('ascii_art.txt')
+SCRIPT_PATH = Path(__file__).resolve()
 README_PATH = Path('README.md')
 SNAPSHOT_PATH = Path('cache/stats_snapshot.json')
 MIN_LINE_WIDTH = 54
+CACHE_COMMENT_LINES = 4
 QUERY_COUNT = {
     'fingerprint_query': 0,
-    'user_getter': 0,
-    'owner_repos_query': 0,
-    'contrib_repos_query': 0,
-    'recursive_loc': 0,
+    'user_repos_query': 0,
+    'commit_history_query': 0,
 }
 HEADERS = {}
 USER_NAME = 'MikeWIseX0'
@@ -37,21 +38,28 @@ def format_plural(unit):
     return 's' if unit != 1 else ''
 
 
+def _add_months(d, months):
+    """Add whole calendar months to date d, clamping day to the target month's length."""
+    total_m = (d.year * 12 + (d.month - 1)) + months
+    year, month_idx = divmod(total_m, 12)
+    month = month_idx + 1
+    day = min(d.day, calendar.monthrange(year, month)[1])
+    return datetime.date(year, month, day)
+
+
 def elapsed_ymd(start_date, today=None):
-    """Return exact 'X years, Y months, Z days' elapsed since start_date."""
+    """Return exact 'X years, Y months, Z days' elapsed since start_date (handles month-end & leap years)."""
     if today is None:
-        today = datetime.date.today()
-    years = today.year - start_date.year
-    months = today.month - start_date.month
-    days = today.day - start_date.day
-    if days < 0:
-        months -= 1
-        prev_month = today.month - 1 or 12
-        prev_year = today.year if today.month > 1 else today.year - 1
-        days += calendar.monthrange(prev_year, prev_month)[1]
-    if months < 0:
-        years -= 1
-        months += 12
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+    if today < start_date:
+        return '0 years, 0 months, 0 days'
+    total_months = (today.year - start_date.year) * 12 + (today.month - start_date.month)
+    anchor = _add_months(start_date, total_months)
+    if anchor > today:
+        total_months -= 1
+        anchor = _add_months(start_date, total_months)
+    years, months = divmod(total_months, 12)
+    days = (today - anchor).days
     return '{} {}, {} {}, {} {}'.format(
         years, 'year' + format_plural(years),
         months, 'month' + format_plural(months),
@@ -85,9 +93,19 @@ def graphql_post(func_name, query, variables, raise_on_error=True):
         raw = err.read().decode('utf-8', errors='replace')
         if not raise_on_error:
             return status, raw
-        raise RuntimeError(f"{func_name} failed with {status}: {raw}") from err
+        raise RuntimeError(f"{func_name} failed with HTTP {status}") from err
+    except urllib.error.URLError as err:
+        if not raise_on_error:
+            return 0, str(err.reason)
+        raise RuntimeError(f"{func_name} network error: {err.reason}") from err
 
-    payload = json.loads(raw)
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as err:
+        if not raise_on_error:
+            return status, raw
+        raise RuntimeError(f"{func_name} returned invalid JSON") from err
+
     if 'errors' in payload:
         if not raise_on_error:
             return status, payload
@@ -100,20 +118,24 @@ def simple_request(func_name, query, variables):
     return payload
 
 
+def _read_lf_bytes(path):
+    """Read file bytes with normalized LF line endings so hashes match across OSes."""
+    return path.read_bytes().replace(b'\r\n', b'\n')
+
+
 def compute_config_hash():
-    """Hash profile.json and ascii_art.txt to detect local configuration edits."""
+    """Hash profile.json, ascii_art.txt, and today.py to detect any local/template edit."""
     h = hashlib.sha256()
-    h.update(CONFIG_PATH.read_bytes())
-    h.update(b'\0')
-    h.update(ASCII_PATH.read_bytes())
+    for p in (CONFIG_PATH, ASCII_PATH, SCRIPT_PATH):
+        h.update(_read_lf_bytes(p))
+        h.update(b'\0')
     return h.hexdigest()
 
 
-def fetch_remote_fingerprint(cursor=None, rows=None):
+def fetch_remote_fingerprint():
     """1-call lightweight check across all accessible repos to detect any remote change."""
-    if rows is None:
-        rows = []
-    query_count('fingerprint_query')
+    rows = []
+    cursor = None
     query = '''
     query ($login: String!, $cursor: String) {
         user(login: $login) {
@@ -131,6 +153,15 @@ def fetch_remote_fingerprint(cursor=None, rows=None):
                         pushedAt
                         updatedAt
                         description
+                        defaultBranchRef {
+                            target {
+                                ... on Commit {
+                                    history {
+                                        totalCount
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 pageInfo {
@@ -140,53 +171,56 @@ def fetch_remote_fingerprint(cursor=None, rows=None):
             }
         }
     }'''
-    payload = simple_request('fingerprint_query', query, {'login': USER_NAME, 'cursor': cursor})
-    repos = payload['data']['user']['repositories']
-    for edge in repos['edges']:
-        n = edge['node']
-        rows.append((
-            n['nameWithOwner'],
-            bool(n['isPrivate']),
-            bool(n['isFork']),
-            int(n.get('stargazerCount', 0)),
-            n.get('pushedAt') or '',
-            n.get('updatedAt') or '',
-            n.get('description') or '',
-        ))
-    if repos['pageInfo']['hasNextPage']:
-        return fetch_remote_fingerprint(repos['pageInfo']['endCursor'], rows)
+    while True:
+        query_count('fingerprint_query')
+        payload = simple_request('fingerprint_query', query, {'login': USER_NAME, 'cursor': cursor})
+        repos = payload['data']['user']['repositories']
+        for edge in repos['edges']:
+            n = edge['node']
+            branch_ref = n.get('defaultBranchRef')
+            commit_total = branch_ref['target']['history']['totalCount'] if branch_ref else 0
+            rows.append((
+                n['nameWithOwner'],
+                bool(n['isPrivate']),
+                bool(n['isFork']),
+                int(n.get('stargazerCount', 0)),
+                int(commit_total),
+                n.get('pushedAt') or '',
+                n.get('updatedAt') or '',
+                n.get('description') or '',
+            ))
+        if not repos['pageInfo']['hasNextPage']:
+            break
+        cursor = repos['pageInfo']['endCursor']
+
     rows.sort()
     return hashlib.sha256(json.dumps(rows, separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def user_getter(username):
-    query_count('user_getter')
+def fetch_user_and_repos():
+    """Fetch user ID, creation timestamp, and all accessible repositories in a single paginated query."""
+    nodes_by_name = {}
+    cursor = None
+    owner_id = None
+    created_at = None
     query = '''
-    query($login: String!) {
+    query ($login: String!, $cursor: String) {
         user(login: $login) {
             id
             createdAt
-        }
-    }'''
-    payload = simple_request(user_getter.__name__, query, {'login': username})
-    user = payload['data']['user']
-    return {'id': user['id']}, user['createdAt']
-
-
-def fetch_repos_metadata(owner_affiliation, query_key, cursor=None, nodes=None):
-    """Fetch repository metadata, languages, and commit totals via GraphQL."""
-    if nodes is None:
-        nodes = []
-    query_count(query_key)
-    query = '''
-    query ($owner_affiliation: [RepositoryAffiliation], $login: String!, $cursor: String) {
-        user(login: $login) {
-            repositories(first: 60, after: $cursor, ownerAffiliations: $owner_affiliation) {
+            repositories(
+                first: 60
+                after: $cursor
+                ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]
+            ) {
                 edges {
                     node {
                         ... on Repository {
                             name
                             nameWithOwner
+                            owner {
+                                login
+                            }
                             url
                             description
                             isFork
@@ -225,17 +259,30 @@ def fetch_repos_metadata(owner_affiliation, query_key, cursor=None, nodes=None):
             }
         }
     }'''
-    variables = {'owner_affiliation': owner_affiliation, 'login': USER_NAME, 'cursor': cursor}
-    payload = simple_request(query_key, query, variables)
-    repos = payload['data']['user']['repositories']
-    nodes = nodes + [edge['node'] for edge in repos['edges']]
-    if repos['pageInfo']['hasNextPage']:
-        return fetch_repos_metadata(owner_affiliation, query_key, repos['pageInfo']['endCursor'], nodes)
-    return nodes
+    while True:
+        query_count('user_repos_query')
+        payload = simple_request('user_repos_query', query, {'login': USER_NAME, 'cursor': cursor})
+        user = payload['data']['user']
+        if owner_id is None:
+            owner_id = {'id': user['id']}
+            created_at = user['createdAt']
+        repos = user['repositories']
+        for edge in repos['edges']:
+            node = edge['node']
+            nodes_by_name[node['nameWithOwner'].lower()] = node
+        if not repos['pageInfo']['hasNextPage']:
+            break
+        cursor = repos['pageInfo']['endCursor']
+
+    return owner_id, created_at, list(nodes_by_name.values())
 
 
-def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, deletion_total=0, my_commits=0, cursor=None):
-    query_count('recursive_loc')
+def fetch_repo_loc(owner, repo_name, cache_entries, cache_comment):
+    """Iteratively paginate a repository's commit history and sum commits and LOC by OWNER_ID."""
+    addition_total = 0
+    deletion_total = 0
+    my_commits = 0
+    cursor = None
     query = '''
     query ($repo_name: String!, $owner: String!, $cursor: String) {
         repository(name: $repo_name, owner: $owner) {
@@ -264,113 +311,107 @@ def recursive_loc(owner, repo_name, data, cache_comment, addition_total=0, delet
             }
         }
     }'''
-    variables = {'repo_name': repo_name, 'owner': owner, 'cursor': cursor}
-    status, payload = graphql_post('recursive_loc', query, variables, raise_on_error=False)
-    if status == 200 and isinstance(payload, dict) and 'errors' not in payload:
+    while True:
+        query_count('commit_history_query')
+        status, payload = graphql_post(
+            'commit_history_query',
+            query,
+            {'repo_name': repo_name, 'owner': owner, 'cursor': cursor},
+            raise_on_error=False,
+        )
+        if status != 200 or not isinstance(payload, dict) or 'errors' in payload:
+            write_cache_file(cache_entries, cache_comment)
+            if status == 403:
+                raise RuntimeError('GitHub secondary rate limit hit while fetching commit history.')
+            raise RuntimeError(f"commit_history_query failed with HTTP {status}")
+
         branch_ref = payload['data']['repository']['defaultBranchRef']
         if branch_ref is None:
             return 0, 0, 0
-        return loc_counter_one_repo(
-            owner,
-            repo_name,
-            data,
-            cache_comment,
-            branch_ref['target']['history'],
-            addition_total,
-            deletion_total,
-            my_commits,
-        )
-    force_close_file(data, cache_comment)
-    if status == 403:
-        raise RuntimeError('GitHub secondary rate limit hit while fetching commit history.')
-    raise RuntimeError(f"recursive_loc failed with {status}: {payload}")
+        history = branch_ref['target']['history']
+        for edge in history['edges']:
+            node = edge['node']
+            if node['author'] and node['author']['user'] == OWNER_ID:
+                my_commits += 1
+                addition_total += node['additions']
+                deletion_total += node['deletions']
 
-
-def loc_counter_one_repo(owner, repo_name, data, cache_comment, history, addition_total, deletion_total, my_commits):
-    for edge in history['edges']:
-        node = edge['node']
-        if node['author'] and node['author']['user'] == OWNER_ID:
-            my_commits += 1
-            addition_total += node['additions']
-            deletion_total += node['deletions']
-
-    if not history['edges'] or not history['pageInfo']['hasNextPage']:
-        return addition_total, deletion_total, my_commits
-    return recursive_loc(
-        owner,
-        repo_name,
-        data,
-        cache_comment,
-        addition_total,
-        deletion_total,
-        my_commits,
-        history['pageInfo']['endCursor'],
-    )
+        if not history['edges'] or not history['pageInfo']['hasNextPage']:
+            return addition_total, deletion_total, my_commits
+        cursor = history['pageInfo']['endCursor']
 
 
 def cache_path():
     os.makedirs('cache', exist_ok=True)
-    return os.path.join('cache', hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest() + '.txt')
+    return Path('cache') / (hashlib.sha256(USER_NAME.encode('utf-8')).hexdigest() + '.txt')
 
 
-def cache_builder(nodes, comment_size=4, force_cache=False):
+def read_cache_file(comment_size=CACHE_COMMENT_LINES):
+    """Load hashed per-repository commit/LOC cache as a dict keyed by repo_hash."""
     filename = cache_path()
-    try:
-        with open(filename, 'r', encoding='utf-8') as f:
-            data = f.readlines()
-    except FileNotFoundError:
-        data = ['Cache line\n' for _ in range(comment_size)]
-        with open(filename, 'w', encoding='utf-8') as f:
-            f.writelines(data)
+    default_comment = [
+        '# Per-repository commit and LOC cache (repository names are SHA-256 hashed)\n',
+        '# Format: <sha256_repo_hash> <total_commits> <authored_commits> <additions> <deletions>\n',
+        '# Automatically maintained by today.py\n',
+        '\n',
+    ][:comment_size]
+    if not filename.exists():
+        return default_comment, {}
 
-    if len(data) - comment_size != len(nodes) or force_cache:
-        flush_cache(nodes, filename, comment_size)
-        with open(filename, 'r', encoding='utf-8') as f:
-            data = f.readlines()
+    raw_lines = filename.read_text(encoding='utf-8').splitlines(keepends=True)
+    comment = raw_lines[:comment_size] if len(raw_lines) >= comment_size else default_comment
+    entries = {}
+    for line in raw_lines[comment_size:]:
+        parts = line.split()
+        if len(parts) == 5:
+            try:
+                entries[parts[0]] = (int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
+            except ValueError:
+                continue
+    return comment, entries
 
-    cache_comment = data[:comment_size]
-    data = data[comment_size:]
-    for index, node in enumerate(nodes):
+
+def write_cache_file(entries, comment):
+    """Persist hashed cache deterministically sorted by repo_hash (LF endings)."""
+    lines = list(comment)
+    for repo_hash in sorted(entries):
+        total_c, my_c, adds, dels = entries[repo_hash]
+        lines.append(f"{repo_hash} {total_c} {my_c} {adds} {dels}\n")
+    cache_path().write_text(''.join(lines), encoding='utf-8', newline='\n')
+
+
+def cache_builder(nodes, comment_size=CACHE_COMMENT_LINES, force_cache=False):
+    """Incrementally update commit/LOC cache keyed by repo_hash without wiping unchanged repos."""
+    cache_comment, prev_entries = read_cache_file(comment_size)
+    if force_cache:
+        prev_entries = {}
+
+    active_entries = {}
+    for node in nodes:
         repo_name_with_owner = node['nameWithOwner']
         repo_hash = hashlib.sha256(repo_name_with_owner.encode('utf-8')).hexdigest()
-        existing_hash, commit_count, *_ = data[index].split()
-        if existing_hash != repo_hash:
-            continue
-        branch_ref = node['defaultBranchRef']
+        branch_ref = node.get('defaultBranchRef')
         if branch_ref is None:
-            data[index] = f"{repo_hash} 0 0 0 0\n"
+            active_entries[repo_hash] = (0, 0, 0, 0)
             continue
-        total_commits = branch_ref['target']['history']['totalCount']
-        if int(commit_count) != total_commits:
-            owner, repo_name = repo_name_with_owner.split('/')
-            adds, dels, my_commits = recursive_loc(owner, repo_name, data, cache_comment)
-            data[index] = f"{repo_hash} {total_commits} {my_commits} {adds} {dels}\n"
 
-    with open(filename, 'w', encoding='utf-8') as f:
-        f.writelines(cache_comment)
-        f.writelines(data)
+        total_commits = int(branch_ref['target']['history']['totalCount'])
+        cached = prev_entries.get(repo_hash)
+        if cached is not None and cached[0] == total_commits:
+            active_entries[repo_hash] = cached
+        else:
+            owner, repo_name = repo_name_with_owner.split('/', 1)
+            merged_for_save = {**prev_entries, **active_entries}
+            adds, dels, my_commits = fetch_repo_loc(owner, repo_name, merged_for_save, cache_comment)
+            active_entries[repo_hash] = (total_commits, my_commits, adds, dels)
 
-    commits = sum(int(line.split()[2]) for line in data)
-    contributed_with_commits = sum(1 for line in data if int(line.split()[2]) > 0)
-    loc_add = sum(int(line.split()[3]) for line in data)
-    loc_del = sum(int(line.split()[4]) for line in data)
+    write_cache_file(active_entries, cache_comment)
+
+    commits = sum(v[1] for v in active_entries.values())
+    contributed_with_commits = sum(1 for v in active_entries.values() if v[1] > 0)
+    loc_add = sum(v[2] for v in active_entries.values())
+    loc_del = sum(v[3] for v in active_entries.values())
     return commits, loc_add, loc_del, loc_add - loc_del, contributed_with_commits
-
-
-def flush_cache(nodes, filename, comment_size):
-    with open(filename, 'r', encoding='utf-8') as f:
-        header = f.readlines()[:comment_size] if comment_size > 0 else []
-    with open(filename, 'w', encoding='utf-8') as f:
-        f.writelines(header)
-        for node in nodes:
-            repo_hash = hashlib.sha256(node['nameWithOwner'].encode('utf-8')).hexdigest()
-            f.write(f"{repo_hash} 0 0 0 0\n")
-
-
-def force_close_file(data, cache_comment):
-    with open(cache_path(), 'w', encoding='utf-8') as f:
-        f.writelines(cache_comment)
-        f.writelines(data)
 
 
 def aggregate_languages(nodes, max_languages=4):
@@ -389,14 +430,14 @@ def aggregate_languages(nodes, max_languages=4):
         return []
     ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)[:max_languages]
     top_sum = sum(size for _, size in ranked)
-    result = []
-    for name, size in ranked:
-        result.append({
+    return [
+        {
             'name': name,
             'percent': round(size / top_sum * 100.0, 1),
             'color': colors.get(name, '#8b949e'),
-        })
-    return result
+        }
+        for name, size in ranked
+    ]
 
 
 def shorten_summary(text, max_len=24):
@@ -435,13 +476,13 @@ def build_public_repos(config, owner_nodes):
             'display_name': node['name'],
             'summary': summary,
             'url': node['url'],
-            'stars': node.get('stargazerCount', 0),
+            'stars': int(node.get('stargazerCount', 0)),
             'pushed_at': node.get('pushedAt') or node.get('updatedAt') or '',
         })
     return entries
 
 
-def default_snapshot(config):
+def default_snapshot():
     return {
         'repos': 0,
         'contrib': 0,
@@ -457,14 +498,15 @@ def default_snapshot(config):
 
 
 def load_snapshot(config):
-    defaults = default_snapshot(config)
+    defaults = default_snapshot()
     if not SNAPSHOT_PATH.exists():
         return defaults
     try:
         saved = json.loads(SNAPSHOT_PATH.read_text(encoding='utf-8'))
+        if not isinstance(saved, dict):
+            return defaults
         merged = {**defaults, **saved}
         ignored = {name.lower() for name in config.get('repo_watcher', {}).get('ignore_repos', [])}
-        # Support migrating cleanly from legacy watched_repos snapshot format
         raw_repos = saved.get('public_repos')
         if raw_repos is None:
             raw_repos = [
@@ -472,7 +514,7 @@ def load_snapshot(config):
                     'display_name': w['display_name'],
                     'summary': shorten_summary(w.get('summary', ''), max_len=24),
                     'url': w.get('url'),
-                    'stars': w.get('stars', 0),
+                    'stars': int(w.get('stars', 0)),
                     'pushed_at': w.get('pushed_at', ''),
                 }
                 for w in saved.get('watched_repos', [])
@@ -483,13 +525,14 @@ def load_snapshot(config):
             if r.get('display_name', '').lower() not in ignored
         ]
         return merged
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError) as err:
+        print(f"Warning: could not read {SNAPSHOT_PATH}: {err}", file=sys.stderr)
         return defaults
 
 
 def save_snapshot(snapshot):
     os.makedirs('cache', exist_ok=True)
-    SNAPSHOT_PATH.write_text(json.dumps(snapshot, indent=2) + '\n', encoding='utf-8')
+    SNAPSHOT_PATH.write_text(json.dumps(snapshot, indent=2) + '\n', encoding='utf-8', newline='\n')
 
 
 def make_dots(avail):
@@ -615,7 +658,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     right_end_y = stats_y + 3 * row_lh + lang_block_h
 
     content_bottom_y = max(left_end_y, right_end_y)
-    show_footer = stats_cfg.get('show_synced_footer', True) or stats_cfg.get('show_color_palette', True)
+    show_footer = stats_cfg.get('show_synced_footer', False) or stats_cfg.get('show_color_palette', False)
     footer_div_y = content_bottom_y + 18
     svg_height = (footer_div_y + 38) if show_footer else (content_bottom_y + 24)
 
@@ -732,7 +775,6 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         f'</text>'
     )
 
-    # Segmented top languages bar + compact legend
     lang_xml = ''
     if languages:
         bar_x = rx
@@ -771,13 +813,12 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             f'<g{leg_group_attr}>\n' + '\n'.join(legend_items) + '\n</g>\n'
         )
 
-    # Bottom footer: neofetch color palette + optional synced timestamp
     footer_xml = ''
     if show_footer:
         parts = [
             f'<line x1="{margin_x}" y1="{footer_div_y}" x2="{svg_width - margin_x}" y2="{footer_div_y}" stroke="{theme["divider"]}" stroke-width="1"/>'
         ]
-        if stats_cfg.get('show_color_palette', True):
+        if stats_cfg.get('show_color_palette', False):
             swatches = theme.get('palette', [])
             swatch_y = footer_div_y + 13
             for i, col in enumerate(swatches):
@@ -785,7 +826,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
                 parts.append(
                     f'<rect x="{margin_x + i * 24}" y="{swatch_y}" width="18" height="10" rx="2.5" fill="{escape(col)}"{sw_anim}/>'
                 )
-        if stats_cfg.get('show_synced_footer', True):
+        if stats_cfg.get('show_synced_footer', False):
             synced_at = snapshot.get('synced_at') or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
             parts.append(
                 f'<text x="{svg_width - margin_x}" y="{footer_div_y + 22}" text-anchor="end" class="footer">synced {escape(synced_at)} UTC</text>'
@@ -863,7 +904,6 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             "</text>\n"
         )
 
-    # Windows-style terminal controls on top-right matching PROJECT.EXE (minimize, maximize, close)
     win_ctrl_x = svg_width - 96
     win_controls_xml = (
         f'<text x="20" y="21" class="titlebar">&gt;_</text>\n'
@@ -978,13 +1018,14 @@ def main():
     USER_NAME = os.environ.get('USER_NAME') or config.get('username', 'MikeWIseX0')
     stats_cfg = config['stats_section']
     config_hash = compute_config_hash()
-    today_utc = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
+    today_utc_date = datetime.datetime.now(datetime.timezone.utc).date()
+    today_utc = today_utc_date.isoformat()
 
     token = os.environ.get('ACCESS_TOKEN')
     if args.local or not token:
         created_str = stats_cfg.get('account_created', '2022-11-12')
         created_dt = datetime.date.fromisoformat(created_str[:10])
-        age_str = elapsed_ymd(created_dt)
+        age_str = elapsed_ymd(created_dt, today_utc_date)
         snapshot = load_snapshot(config)
         mode_note = 'local (preserved snapshot stats)'
     else:
@@ -1003,30 +1044,33 @@ def main():
             print(f"No updates detected ({sum(QUERY_COUNT.values())} GraphQL call) — skipping rebuild.")
             return
 
-        user_data, acc_date = user_getter(USER_NAME)
-        OWNER_ID = user_data
+        OWNER_ID, acc_date, all_nodes = fetch_user_and_repos()
         created_dt = datetime.date.fromisoformat(acc_date[:10])
-        age_str = elapsed_ymd(created_dt)
+        age_str = elapsed_ymd(created_dt, today_utc_date)
 
-        owner_nodes = fetch_repos_metadata(['OWNER'], 'owner_repos_query')
-        contrib_nodes = fetch_repos_metadata(['OWNER', 'COLLABORATOR', 'ORGANIZATION_MEMBER'], 'contrib_repos_query')
+        user_lower = USER_NAME.lower()
+        owner_nodes = [
+            n for n in all_nodes
+            if (n.get('owner') or {}).get('login', '').lower() == user_lower
+        ]
 
         exclude_forks = bool(stats_cfg.get('exclude_forks', True))
         exclude_profile_repo = bool(stats_cfg.get('exclude_profile_repo', True))
         contributed_requires_commits = bool(stats_cfg.get('contributed_requires_commits', True))
-        profile_repo_lower = USER_NAME.lower()
 
         filtered_owner = [
             n for n in owner_nodes
             if not (exclude_forks and n['isFork'])
-            and not (exclude_profile_repo and n['name'].lower() == profile_repo_lower)
+            and not (exclude_profile_repo and n['name'].lower() == user_lower)
         ]
         filtered_contrib = [
-            n for n in contrib_nodes
-            if not (exclude_profile_repo and n['name'].lower() == profile_repo_lower)
+            n for n in all_nodes
+            if not (exclude_profile_repo and n['name'].lower() == user_lower)
         ]
 
-        commits, loc_add, loc_del, loc_total, contributed_with_commits = cache_builder(filtered_contrib, 4)
+        commits, loc_add, loc_del, loc_total, contributed_with_commits = cache_builder(
+            filtered_contrib, CACHE_COMMENT_LINES
+        )
         contrib_count = contributed_with_commits if contributed_requires_commits else len(filtered_contrib)
         languages = aggregate_languages(filtered_owner, int(stats_cfg.get('max_languages', 4)))
         public_repos = build_public_repos(config, owner_nodes)
@@ -1034,7 +1078,7 @@ def main():
         snapshot = {
             'repos': len(filtered_owner),
             'contrib': contrib_count,
-            'stars': sum(n.get('stargazerCount', 0) for n in filtered_owner),
+            'stars': sum(int(n.get('stargazerCount', 0)) for n in filtered_owner),
             'commits': commits,
             'loc_add': loc_add,
             'loc_del': loc_del,
@@ -1048,9 +1092,13 @@ def main():
         save_snapshot(snapshot)
         mode_note = f"live GitHub GraphQL ({sum(QUERY_COUNT.values())} API calls)"
 
-    Path('dark_mode.svg').write_text(render_svg(config, ascii_lines, 'dark', age_str, snapshot), encoding='utf-8')
-    Path('light_mode.svg').write_text(render_svg(config, ascii_lines, 'light', age_str, snapshot), encoding='utf-8')
-    README_PATH.write_text(render_readme(config, snapshot), encoding='utf-8')
+    Path('dark_mode.svg').write_text(
+        render_svg(config, ascii_lines, 'dark', age_str, snapshot), encoding='utf-8', newline='\n'
+    )
+    Path('light_mode.svg').write_text(
+        render_svg(config, ascii_lines, 'light', age_str, snapshot), encoding='utf-8', newline='\n'
+    )
+    README_PATH.write_text(render_readme(config, snapshot), encoding='utf-8', newline='\n')
     print(f'Rebuilt dark_mode.svg, light_mode.svg, and README.md [{mode_note}]')
 
 
