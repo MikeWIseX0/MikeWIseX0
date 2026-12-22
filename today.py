@@ -836,7 +836,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             pct_text = format_lang_pct(lang['percent'])
             legend_items.append(
                 f'<circle cx="{ix + 4:.1f}" cy="{legend_y - 4}" r="3.5" fill="{escape(lang["color"])}"/>'
-                f'<text x="{ix + 12:.1f}" y="{legend_y}" class="legend">{escape(lang["name"])} <tspan class="muted">{pct_text}</tspan></text>'
+                f'<text x="{ix + 12:.1f}" y="{legend_y}" class="legend">{escape(lang["name"])} <tspan class="muted">{escape(pct_text)}</tspan></text>'
             )
             ix += iw + gap
 
