@@ -488,6 +488,9 @@ def fmt_int(value):
 def resolve_rows(rows, age_str):
     resolved = []
     for row in rows:
+        if row.get('spacer'):
+            resolved.append((None, None))
+            continue
         key = str(row['key'])
         val = age_str if str(row['value']).strip().upper() == 'AUTO' else str(row['value'])
         resolved.append((key, val))
@@ -511,6 +514,8 @@ def compute_line_width(left_title, left_rows, right_title, right_rows, stats_tit
     for title in (left_title, right_title, stats_title):
         needed = max(needed, len(title) + 8)
     for key, val in left_rows + right_rows:
+        if key is None:
+            continue
         needed = max(needed, 2 + len(key) + 1 + 4 + len(val))
     repo_str = fmt_int(stats['repos'])
     contrib_str = fmt_int(stats['contrib'])
@@ -601,17 +606,18 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             f'{escape(title)} -' + ('—' * dash_count) + '-—-</text>'
         )
 
-    def kv_line(x, y, key, val_str, delay_ms=0, val_id=None, dots_id=None):
+    def kv_line(x, y, key, val_str, delay_ms=0, val_id=None, dots_id=None, bold_val=False):
         key_xml = '.'.join(f'<tspan class="key">{escape(part)}</tspan>' for part in key.split('.'))
         prefix_len = 2 + len(key) + 1
         dots = make_dots(line_width - prefix_len - len(val_str))
         did = f' id="{dots_id}"' if dots_id else ''
         vid = f' id="{val_id}"' if val_id else ''
+        val_cls = 'value stat' if bold_val else 'value'
         return (
             f'<text x="{x}" y="{y}" fill="{theme["fg"]}"{row_attrs(delay_ms)}>'
             f'<tspan class="cc">. </tspan>{key_xml}:'
             f'<tspan class="cc"{did}>{dots}</tspan>'
-            f'<tspan class="value"{vid}>{escape(val_str)}</tspan>'
+            f'<tspan class="{val_cls}"{vid}>{escape(val_str)}</tspan>'
             f'</text>'
         )
 
@@ -627,7 +633,11 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     )
 
     left_xml = [header_line(lx, body_top_y, left_title, delay_ms=40)]
+    left_delay_step = 0
     for idx, (key, val) in enumerate(left_rows, start=1):
+        if key is None:
+            continue
+        left_delay_step += 1
         y = body_top_y + idx * row_lh
         is_uptime = key.lower() == 'uptime'
         left_xml.append(
@@ -636,16 +646,20 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
                 y,
                 key,
                 val,
-                delay_ms=40 + idx * 25,
+                delay_ms=40 + left_delay_step * 25,
                 val_id='age_data' if is_uptime else None,
                 dots_id='age_data_dots' if is_uptime else None,
             )
         )
 
     right_xml = [header_line(rx, body_top_y, right_title, delay_ms=60)]
+    right_delay_step = 0
     for idx, (key, val) in enumerate(right_rows, start=1):
+        if key is None:
+            continue
+        right_delay_step += 1
         y = body_top_y + idx * row_lh
-        right_xml.append(kv_line(rx, y, key, val, delay_ms=60 + idx * 25))
+        right_xml.append(kv_line(rx, y, key, val, delay_ms=60 + right_delay_step * 25))
 
     repo_str = fmt_int(snapshot['repos'])
     contrib_str = fmt_int(snapshot['contrib'])
@@ -659,16 +673,16 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     star_dots = make_dots(line_width - (33 + len(repo_dots) + len(repo_str) + len(contrib_str) + len(star_str)))
     loc_dots = make_dots(line_width - (27 + len(loc_str) + len(add_str) + len(del_str)))
 
-    stats_base_delay = 60 + (len(right_rows) + 1) * 25
+    stats_base_delay = 60 + (right_delay_step + 1) * 25
     right_xml.append(header_line(rx, stats_y, stats_title, delay_ms=stats_base_delay))
     right_xml.append(
         f'<text x="{rx}" y="{stats_y + row_lh}" fill="{theme["fg"]}"{row_attrs(stats_base_delay + 25)}>'
         f'<tspan class="cc">. </tspan>'
         f'<tspan class="key">Repos</tspan>:<tspan class="cc" id="repo_data_dots">{repo_dots}</tspan>'
-        f'<tspan class="value" id="repo_data">{repo_str}</tspan> '
-        f'{{<tspan class="key">Contributed</tspan>: <tspan class="value" id="contrib_data">{contrib_str}</tspan>}} | '
+        f'<tspan class="value stat" id="repo_data">{repo_str}</tspan> '
+        f'{{<tspan class="key">Contributed</tspan>: <tspan class="value stat" id="contrib_data">{contrib_str}</tspan>}} | '
         f'<tspan class="key">Stars</tspan>:<tspan class="cc" id="star_data_dots">{star_dots}</tspan>'
-        f'<tspan class="value" id="star_data">{star_str}</tspan>'
+        f'<tspan class="value stat" id="star_data">{star_str}</tspan>'
         f'</text>'
     )
     right_xml.append(
@@ -680,15 +694,16 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             delay_ms=stats_base_delay + 50,
             val_id='commit_data',
             dots_id='commit_data_dots',
+            bold_val=True,
         )
     )
     right_xml.append(
         f'<text x="{rx}" y="{stats_y + row_lh * 3}" fill="{theme["fg"]}"{row_attrs(stats_base_delay + 75)}>'
         f'<tspan class="cc">. </tspan>'
         f'<tspan class="key">Lines of Code</tspan>:<tspan class="cc" id="loc_data_dots">{loc_dots}</tspan>'
-        f'<tspan class="value" id="loc_data">{loc_str}</tspan> '
-        f'( <tspan class="addColor" id="loc_add">{add_str}</tspan><tspan class="addColor">++</tspan>, '
-        f'<tspan class="delColor" id="loc_del">{del_str}</tspan><tspan class="delColor">--</tspan> )'
+        f'<tspan class="value stat" id="loc_data">{loc_str}</tspan> '
+        f'( <tspan class="addColor stat" id="loc_add">{add_str}</tspan><tspan class="addColor stat">++</tspan>, '
+        f'<tspan class="delColor stat" id="loc_del">{del_str}</tspan><tspan class="delColor stat">--</tspan> )'
         f'</text>'
     )
 
@@ -753,16 +768,37 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         footer_xml = '\n'.join(parts) + '\n'
 
     anim_css = ''
-    cursor_xml = ''
-    scanline_defs = ''
-    scanline_xml = ''
+    titlebar_cursor_tspan = ''
+    viewport_clip_def = (
+        f'<clipPath id="viewportClip"><rect x="0" y="{titlebar_h}" width="{svg_width}" height="{svg_height - titlebar_h}"/></clipPath>\n'
+    )
+    raster_fill = '#ffffff' if mode == 'dark' else '#000000'
+    raster_opacity = '0.026' if mode == 'dark' else '0.018'
+    crt_defs = (
+        viewport_clip_def
+        + '<pattern id="crtRaster" width="4" height="4" patternUnits="userSpaceOnUse">\n'
+        + f'  <rect width="4" height="1" fill="{raster_fill}" fill-opacity="{raster_opacity}"/>\n'
+        + '</pattern>\n'
+    )
+    if mode == 'dark':
+        crt_defs += (
+            '<filter id="crtGlow" x="-10%" y="-10%" width="120%" height="120%">\n'
+            '  <feGaussianBlur stdDeviation="1.5" result="blur"/>\n'
+            '  <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>\n'
+            '</filter>\n'
+        )
+    scanline_xml = (
+        '<g clip-path="url(#viewportClip)">\n'
+        f'<rect x="0" y="{titlebar_h}" width="{svg_width}" height="{svg_height - titlebar_h}" fill="url(#crtRaster)"/>\n'
+        '</g>\n'
+    )
     if animations_enabled:
         scan_travel = (svg_height - titlebar_h) + 60
         anim_css = (
             "@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }\n"
             "@keyframes slideIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }\n"
             "@keyframes cursorBlink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }\n"
-            "@keyframes windowPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }\n"
+            "@keyframes windowPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.48; } }\n"
             "@keyframes barGrow { from { transform: scaleX(0); } to { transform: scaleX(1); } }\n"
             "@keyframes swatchWave { 0%, 100% { opacity: 1; } 50% { opacity: 0.38; } }\n"
             f"@keyframes scanSweep {{ 0% {{ transform: translateY(-52px); opacity: 0; }} 8% {{ opacity: 0.9; }} 90% {{ opacity: 0.9; }} 100% {{ transform: translateY({scan_travel}px); opacity: 0; }} }}\n"
@@ -775,11 +811,9 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             ".swatch { animation: swatchWave 3.2s ease-in-out infinite; }\n"
             f".cursor {{ fill: {theme['accent']}; animation: cursorBlink 1.0s steps(1) infinite; }}\n"
         )
-        cursor_x = svg_width // 2 + int(round(len(window_title) * 3.85)) + 5
-        cursor_xml = f'<rect x="{cursor_x}" y="11" width="7" height="12" rx="1.5" class="cursor"/>\n'
+        titlebar_cursor_tspan = '<tspan class="cursor"> ▌</tspan>'
         scan_opacity = '0.11' if mode == 'dark' else '0.09'
-        scanline_defs = (
-            f'<clipPath id="viewportClip"><rect x="0" y="{titlebar_h}" width="{svg_width}" height="{svg_height - titlebar_h}"/></clipPath>\n'
+        crt_defs += (
             '<linearGradient id="scanGrad" x1="0" y1="0" x2="0" y2="1">\n'
             f'  <stop offset="0%" stop-color="{theme["accent"]}" stop-opacity="0"/>\n'
             f'  <stop offset="50%" stop-color="{theme["accent"]}" stop-opacity="{scan_opacity}"/>\n'
@@ -788,6 +822,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         )
         scanline_xml = (
             '<g clip-path="url(#viewportClip)">\n'
+            f'<rect x="0" y="{titlebar_h}" width="{svg_width}" height="{svg_height - titlebar_h}" fill="url(#crtRaster)"/>\n'
             f'<rect x="0" y="{titlebar_h}" width="{svg_width}" height="48" fill="url(#scanGrad)" class="scanline"/>\n'
             '</g>\n'
         )
@@ -796,8 +831,9 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     accent_layer_xml = ''
     if ascii_accent_tspans:
         accent_cls = 'ascii accent-layer' if animations_enabled else 'ascii'
+        glow_attr = ' filter="url(#crtGlow)"' if mode == 'dark' else ''
         accent_layer_xml = (
-            f'<text x="{ascii_x}" y="{ascii_top}" fill="{theme["accent"]}" class="{accent_cls}">\n'
+            f'<text x="{ascii_x}" y="{ascii_top}" fill="{theme["accent"]}" class="{accent_cls}"{glow_attr}>\n'
             f"{ascii_accent_tspans}\n"
             "</text>\n"
         )
@@ -809,6 +845,11 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         f'<line x1="{win_ctrl_x}" y1="17" x2="{win_ctrl_x + 10}" y2="17" stroke="{theme["muted"]}" stroke-width="1.4" stroke-linecap="round"/>\n'
         f'<rect x="{win_ctrl_x + 28}" y="12" width="9.5" height="9.5" rx="1" fill="none" stroke="{theme["muted"]}" stroke-width="1.35"/>\n'
         f'<path d="M {win_ctrl_x + 56} 12 L {win_ctrl_x + 65.5} 21.5 M {win_ctrl_x + 65.5} 12 L {win_ctrl_x + 56} 21.5" stroke="{theme["muted"]}" stroke-width="1.4" stroke-linecap="round"/>\n'
+    )
+    mid_div_x = int(round((lx + col_px + rx) / 2))
+    col_divider_xml = (
+        f'<line x1="{mid_div_x}" y1="{body_top_y - 12}" x2="{mid_div_x}" y2="{content_bottom_y + 4}" '
+        f'stroke="{theme["divider"]}" stroke-width="1" stroke-opacity="0.55"/>\n'
     )
 
     svg = (
@@ -827,6 +868,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         f".accent {{fill: {theme['accent']};}}\n"
         f".key {{fill: {theme['key']};}}\n"
         f".value {{fill: {theme['value']};}}\n"
+        ".stat {font-weight: 600;}\n"
         f".addColor {{fill: {theme['add']};}}\n"
         f".delColor {{fill: {theme['del']};}}\n"
         f".cc {{fill: {theme['dots']};}}\n"
@@ -838,15 +880,14 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         + "</style>\n"
         "<defs>\n"
         f'<clipPath id="cardClip"><rect width="{svg_width}px" height="{svg_height}px" rx="15"/></clipPath>\n'
-        + scanline_defs
+        + crt_defs
         + "</defs>\n"
         '<g clip-path="url(#cardClip)">\n'
         f'<rect width="{svg_width}px" height="{svg_height}px" fill="{theme["bg"]}"/>\n'
         f'<rect width="{svg_width}px" height="{titlebar_h}px" fill="{theme["titlebar_bg"]}"/>\n'
         f'<line x1="0" y1="{titlebar_h}" x2="{svg_width}" y2="{titlebar_h}" stroke="{theme["divider"]}" stroke-width="1"/>\n'
         + win_controls_xml
-        + f'<text x="{svg_width // 2}" y="21" text-anchor="middle" class="titlebar">{escape(window_title)}</text>\n'
-        + cursor_xml
+        + f'<text x="{svg_width // 2}" y="21" text-anchor="middle" class="titlebar">{escape(window_title)}{titlebar_cursor_tspan}</text>\n'
         + f'<g{ascii_g_attr}>\n'
         f'<text x="{ascii_x}" y="{ascii_top}" fill="{theme["fg"]}" class="ascii">\n'
         f"{ascii_base_tspans}\n"
@@ -854,6 +895,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         + accent_layer_xml
         + "</g>\n"
         f'<line x1="{margin_x}" y1="{divider_y}" x2="{svg_width - margin_x}" y2="{divider_y}" stroke="{theme["divider"]}" stroke-width="1"/>\n'
+        + col_divider_xml
         + '\n'.join(left_xml) + "\n"
         + '\n'.join(right_xml) + "\n"
         + lang_xml

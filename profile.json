@@ -12,9 +12,11 @@
       { "key": "Host", "value": "Iraq" },
       { "key": "Role", "value": "AI-Assisted Builder (Vibecoding)" },
       { "key": "IDE", "value": "Antigravity, Codex, AgentsRoom" },
+      { "spacer": true },
       { "key": "Stack.Backend", "value": "Python, Rust" },
       { "key": "Stack.Frontend", "value": "Vite, React, Tailwind CSS" },
       { "key": "Languages.Real", "value": "Arabic, English" },
+      { "spacer": true },
       { "key": "Philosophy", "value": "100% honest vibecoded systems & apps" }
     ]
   },
@@ -72,7 +74,7 @@
       "value": "#a5d6ff",
       "add": "#3fb950",
       "del": "#f85149",
-      "dots": "#616e7f",
+      "dots": "#424a57",
       "divider": "#30363d",
       "palette": ["#21262d", "#f85149", "#3fb950", "#d29922", "#58a6ff", "#bc8cff", "#39c5cf", "#c9d1d9"]
     },
