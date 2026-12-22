@@ -179,12 +179,15 @@ def fingerprint_from_nodes(nodes):
     for n in nodes:
         if not n or not n.get('nameWithOwner'):
             continue
-        commit_total = (((n.get('defaultBranchRef') or {}).get('target') or {}).get('history') or {}).get('totalCount', 0)
+        target = (n.get('defaultBranchRef') or {}).get('target') or {}
+        head_oid = target.get('oid') or ''
+        commit_total = (target.get('history') or {}).get('totalCount', 0)
         rows.append((
             n['nameWithOwner'],
             bool(n.get('isPrivate')),
             bool(n.get('isFork')),
             int(n.get('stargazerCount', 0)),
+            head_oid,
             int(commit_total),
             n.get('pushedAt') or '',
             n.get('updatedAt') or '',
@@ -218,6 +221,7 @@ def fetch_remote_fingerprint():
                         defaultBranchRef {
                             target {
                                 ... on Commit {
+                                    oid
                                     history {
                                         totalCount
                                     }
@@ -294,6 +298,7 @@ def fetch_user_and_repos():
                             defaultBranchRef {
                                 target {
                                     ... on Commit {
+                                        oid
                                         history {
                                             totalCount
                                         }
@@ -409,7 +414,7 @@ def read_cache_file(comment_size=CACHE_COMMENT_LINES):
     filename = cache_path()
     default_comment = [
         '# Per-repository commit and LOC cache (repository names are SHA-256 hashed)\n',
-        '# Format: <sha256_repo_hash> <total_commits> <authored_commits> <additions> <deletions>\n',
+        '# Format: <sha256_repo_hash> <head_oid> <authored_commits> <additions> <deletions>\n',
         '# Automatically maintained by today.py\n',
         '\n',
     ][:comment_size]
@@ -423,7 +428,7 @@ def read_cache_file(comment_size=CACHE_COMMENT_LINES):
         parts = line.split()
         if len(parts) == 5:
             try:
-                entries[parts[0]] = (int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
+                entries[parts[0]] = (parts[1], int(parts[2]), int(parts[3]), int(parts[4]))
             except ValueError:
                 continue
     return comment, entries
@@ -433,8 +438,8 @@ def write_cache_file(entries, comment):
     """Persist hashed cache deterministically sorted by repo_hash (LF endings)."""
     lines = list(comment)
     for repo_hash in sorted(entries):
-        total_c, my_c, adds, dels = entries[repo_hash]
-        lines.append(f"{repo_hash} {total_c} {my_c} {adds} {dels}\n")
+        head_oid, my_c, adds, dels = entries[repo_hash]
+        lines.append(f"{repo_hash} {head_oid} {my_c} {adds} {dels}\n")
     cache_path().write_text(''.join(lines), encoding='utf-8', newline='\n')
 
 
@@ -447,7 +452,7 @@ def _fetch_repo_loc_worker(owner, repo_name):
 
 
 def cache_builder(nodes, comment_size=CACHE_COMMENT_LINES, force_cache=False):
-    """Incrementally update commit/LOC cache keyed by repo_hash, fetching dirty repos concurrently."""
+    """Incrementally update commit/LOC cache keyed by repo_hash + HEAD oid, fetching dirty repos concurrently."""
     cache_comment, prev_entries = read_cache_file(comment_size)
     if force_cache:
         prev_entries = {}
@@ -457,36 +462,35 @@ def cache_builder(nodes, comment_size=CACHE_COMMENT_LINES, force_cache=False):
     for node in nodes:
         repo_name_with_owner = node['nameWithOwner']
         repo_hash = hashlib.sha256(repo_name_with_owner.encode('utf-8')).hexdigest()
-        branch_ref = node.get('defaultBranchRef')
-        history_meta = ((branch_ref or {}).get('target') or {}).get('history')
-        if not history_meta:
-            active_entries[repo_hash] = (0, 0, 0, 0)
+        target = (node.get('defaultBranchRef') or {}).get('target') or {}
+        head_oid = target.get('oid')
+        if not head_oid:
+            active_entries[repo_hash] = ('none', 0, 0, 0)
             continue
 
-        total_commits = int(history_meta.get('totalCount', 0))
         cached = prev_entries.get(repo_hash)
-        if cached is not None and cached[0] == total_commits:
+        if cached is not None and cached[0] == head_oid:
             active_entries[repo_hash] = cached
         else:
             owner, repo_name = repo_name_with_owner.split('/', 1)
-            dirty_jobs.append((repo_hash, total_commits, owner, repo_name))
+            dirty_jobs.append((repo_hash, head_oid, owner, repo_name))
 
     try:
         if len(dirty_jobs) == 1:
-            repo_hash, total_commits, owner, repo_name = dirty_jobs[0]
+            repo_hash, head_oid, owner, repo_name = dirty_jobs[0]
             adds, dels, my_commits = fetch_repo_loc(owner, repo_name)
-            active_entries[repo_hash] = (total_commits, my_commits, adds, dels)
+            active_entries[repo_hash] = (head_oid, my_commits, adds, dels)
         elif len(dirty_jobs) > 1:
             workers = min(MAX_LOC_WORKERS, len(dirty_jobs))
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 future_map = {
-                    pool.submit(_fetch_repo_loc_worker, owner, repo_name): (repo_hash, total_commits)
-                    for repo_hash, total_commits, owner, repo_name in dirty_jobs
+                    pool.submit(_fetch_repo_loc_worker, owner, repo_name): (repo_hash, head_oid)
+                    for repo_hash, head_oid, owner, repo_name in dirty_jobs
                 }
                 for fut in concurrent.futures.as_completed(future_map):
-                    repo_hash, total_commits = future_map[fut]
+                    repo_hash, head_oid = future_map[fut]
                     adds, dels, my_commits = fut.result()
-                    active_entries[repo_hash] = (total_commits, my_commits, adds, dels)
+                    active_entries[repo_hash] = (head_oid, my_commits, adds, dels)
     except Exception:
         write_cache_file({**prev_entries, **active_entries}, cache_comment)
         raise
@@ -893,7 +897,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     footer_xml = ''
     if show_footer:
         parts = [
-            f'<line x1="{margin_x}" y1="{footer_div_y}" x2="{svg_width - margin_x}" y2="{footer_div_y}" stroke="{theme["divider"]}" stroke-width="1"/>'
+            f'<line x1="{margin_x}" y1="{footer_div_y}" x2="{svg_width - margin_x}" y2="{footer_div_y}" stroke="{theme["divider"]}" stroke-width="1" shape-rendering="crispEdges"/>'
         ]
         if stats_cfg.get('show_color_palette', False):
             swatches = theme.get('palette', [])
@@ -996,13 +1000,13 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     mid_div_x = int(round((lx + col_px + rx) / 2))
     col_divider_xml = (
         f'<line x1="{mid_div_x}" y1="{body_top_y - 12}" x2="{mid_div_x}" y2="{content_bottom_y + 4}" '
-        f'stroke="{theme["divider"]}" stroke-width="1" stroke-opacity="0.55"/>\n'
+        f'stroke="{theme["divider"]}" stroke-width="1" stroke-opacity="0.55" shape-rendering="crispEdges"/>\n'
     )
 
     footer_css = f".footer {{font-size: 12px; fill: {theme['muted']};}}\n" if stats_cfg.get('show_synced_footer', False) else ''
     svg = (
         "<?xml version='1.0' encoding='UTF-8'?>\n"
-        f'<svg xmlns="http://www.w3.org/2000/svg" font-family="ConsolasFallback,Consolas,monospace" width="{svg_width}px" height="{svg_height}px" font-size="15px">\n'
+        f'<svg xmlns="http://www.w3.org/2000/svg" font-family="ConsolasFallback,Consolas,monospace" width="{svg_width}px" height="{svg_height}px" viewBox="0 0 {svg_width} {svg_height}" font-size="15px">\n'
         "<style>\n"
         "@font-face {\n"
         "src: local('Consolas'), local('Consolas Bold');\n"
@@ -1032,7 +1036,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         '<g clip-path="url(#cardClip)">\n'
         f'<rect width="{svg_width}px" height="{svg_height}px" fill="{theme["bg"]}"/>\n'
         f'<rect width="{svg_width}px" height="{titlebar_h}px" fill="{theme["titlebar_bg"]}"/>\n'
-        f'<line x1="0" y1="{titlebar_h}" x2="{svg_width}" y2="{titlebar_h}" stroke="{theme["divider"]}" stroke-width="1"/>\n'
+        f'<line x1="0" y1="{titlebar_h}" x2="{svg_width}" y2="{titlebar_h}" stroke="{theme["divider"]}" stroke-width="1" shape-rendering="crispEdges"/>\n'
         + win_controls_xml
         + f'<text x="{svg_width // 2}" y="21" text-anchor="middle" class="titlebar">{escape(window_title)}{titlebar_cursor_tspan}</text>\n'
         + f'<g{ascii_g_attr}>\n'
@@ -1041,7 +1045,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         "</text>\n"
         + accent_layer_xml
         + "</g>\n"
-        f'<line x1="{margin_x}" y1="{divider_y}" x2="{svg_width - margin_x}" y2="{divider_y}" stroke="{theme["divider"]}" stroke-width="1"/>\n'
+        f'<line x1="{margin_x}" y1="{divider_y}" x2="{svg_width - margin_x}" y2="{divider_y}" stroke="{theme["divider"]}" stroke-width="1" shape-rendering="crispEdges"/>\n'
         + col_divider_xml
         + '\n'.join(left_xml) + "\n"
         + '\n'.join(right_xml) + "\n"
@@ -1176,7 +1180,8 @@ def main():
                 'remote_fingerprint': remote_fingerprint,
             }
             save_snapshot(snapshot)
-            mode_note = f"live GitHub GraphQL ({sum(QUERY_COUNT.values())} API calls)"
+            api_calls = sum(QUERY_COUNT.values())
+            mode_note = f"live GitHub GraphQL ({api_calls} API {'call' if api_calls == 1 else 'calls'})"
 
         (BASE_DIR / 'dark_mode.svg').write_text(
             render_svg(config, ascii_lines, 'dark', age_str, snapshot), encoding='utf-8', newline='\n'
