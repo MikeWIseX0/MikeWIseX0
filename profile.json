@@ -2,6 +2,7 @@
   "username": "MikeWIseX0",
   "window_title": "mikewise@github: ~/profile",
   "ascii_window_accent": true,
+  "animations": true,
   "left_section": {
     "title": "mikewise@github",
     "rows": [
@@ -56,7 +57,7 @@
       { "name": "TypeScript", "percent": 12.0, "color": "#3178c6" },
       { "name": "C#", "percent": 8.0, "color": "#178600" }
     ],
-    "show_synced_footer": true,
+    "show_synced_footer": false,
     "show_color_palette": true
   },
   "themes": {

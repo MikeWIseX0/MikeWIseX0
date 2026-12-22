@@ -561,6 +561,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     stats_title = str(stats_cfg['title'])
     window_title = str(config.get('window_title', f"{USER_NAME.lower()}@github: ~/profile"))
     accent_enabled = bool(config.get('ascii_window_accent', True))
+    animations_enabled = bool(config.get('animations', True))
 
     left_rows = resolve_rows(config['left_section']['rows'], age_str)
     right_rows = resolve_rows(config['right_section']['rows'], age_str) + build_project_rows(snapshot['watched_repos'])
@@ -595,20 +596,30 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     footer_div_y = content_bottom_y + 18
     svg_height = (footer_div_y + 38) if show_footer else (content_bottom_y + 24)
 
-    def header_line(x, y, title):
-        dash_count = max(1, line_width - len(title) - 5)
-        return f'<tspan x="{x}" y="{y}">{escape(title)}</tspan> -' + ('—' * dash_count) + '-—-'
+    def row_attrs(delay_ms):
+        if not animations_enabled:
+            return ''
+        return f' class="row" style="animation-delay: {delay_ms}ms;"'
 
-    def kv_line(x, y, key, val_str, val_id=None, dots_id=None):
+    def header_line(x, y, title, delay_ms=0):
+        dash_count = max(1, line_width - len(title) - 5)
+        return (
+            f'<text x="{x}" y="{y}" fill="{theme["fg"]}"{row_attrs(delay_ms)}>'
+            f'{escape(title)} -' + ('—' * dash_count) + '-—-</text>'
+        )
+
+    def kv_line(x, y, key, val_str, delay_ms=0, val_id=None, dots_id=None):
         key_xml = '.'.join(f'<tspan class="key">{escape(part)}</tspan>' for part in key.split('.'))
         prefix_len = 2 + len(key) + 1
         dots = make_dots(line_width - prefix_len - len(val_str))
         did = f' id="{dots_id}"' if dots_id else ''
         vid = f' id="{val_id}"' if val_id else ''
         return (
-            f'<tspan x="{x}" y="{y}" class="cc">. </tspan>{key_xml}:'
+            f'<text x="{x}" y="{y}" fill="{theme["fg"]}"{row_attrs(delay_ms)}>'
+            f'<tspan class="cc">. </tspan>{key_xml}:'
             f'<tspan class="cc"{did}>{dots}</tspan>'
             f'<tspan class="value"{vid}>{escape(val_str)}</tspan>'
+            f'</text>'
         )
 
     ascii_tspans = '\n'.join(
@@ -616,7 +627,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         for i, line in enumerate(ascii_lines)
     )
 
-    left_xml = [header_line(lx, body_top_y, left_title)]
+    left_xml = [header_line(lx, body_top_y, left_title, delay_ms=80)]
     for idx, (key, val) in enumerate(left_rows, start=1):
         y = body_top_y + idx * row_lh
         is_uptime = key.lower() == 'uptime'
@@ -626,15 +637,16 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
                 y,
                 key,
                 val,
+                delay_ms=80 + idx * 35,
                 val_id='age_data' if is_uptime else None,
                 dots_id='age_data_dots' if is_uptime else None,
             )
         )
 
-    right_xml = [header_line(rx, body_top_y, right_title)]
+    right_xml = [header_line(rx, body_top_y, right_title, delay_ms=110)]
     for idx, (key, val) in enumerate(right_rows, start=1):
         y = body_top_y + idx * row_lh
-        right_xml.append(kv_line(rx, y, key, val))
+        right_xml.append(kv_line(rx, y, key, val, delay_ms=110 + idx * 35))
 
     repo_str = fmt_int(snapshot['repos'])
     contrib_str = fmt_int(snapshot['contrib'])
@@ -648,24 +660,37 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     star_dots = make_dots(line_width - (33 + len(repo_dots) + len(repo_str) + len(contrib_str) + len(star_str)))
     loc_dots = make_dots(line_width - (27 + len(loc_str) + len(add_str) + len(del_str)))
 
-    right_xml.append(header_line(rx, stats_y, stats_title))
+    stats_base_delay = 110 + (len(right_rows) + 1) * 35
+    right_xml.append(header_line(rx, stats_y, stats_title, delay_ms=stats_base_delay))
     right_xml.append(
-        f'<tspan x="{rx}" y="{stats_y + row_lh}" class="cc">. </tspan>'
+        f'<text x="{rx}" y="{stats_y + row_lh}" fill="{theme["fg"]}"{row_attrs(stats_base_delay + 35)}>'
+        f'<tspan class="cc">. </tspan>'
         f'<tspan class="key">Repos</tspan>:<tspan class="cc" id="repo_data_dots">{repo_dots}</tspan>'
         f'<tspan class="value" id="repo_data">{repo_str}</tspan> '
         f'{{<tspan class="key">Contributed</tspan>: <tspan class="value" id="contrib_data">{contrib_str}</tspan>}} | '
         f'<tspan class="key">Stars</tspan>:<tspan class="cc" id="star_data_dots">{star_dots}</tspan>'
         f'<tspan class="value" id="star_data">{star_str}</tspan>'
+        f'</text>'
     )
     right_xml.append(
-        kv_line(rx, stats_y + row_lh * 2, 'Commits', commit_str, val_id='commit_data', dots_id='commit_data_dots')
+        kv_line(
+            rx,
+            stats_y + row_lh * 2,
+            'Commits',
+            commit_str,
+            delay_ms=stats_base_delay + 70,
+            val_id='commit_data',
+            dots_id='commit_data_dots',
+        )
     )
     right_xml.append(
-        f'<tspan x="{rx}" y="{stats_y + row_lh * 3}" class="cc">. </tspan>'
+        f'<text x="{rx}" y="{stats_y + row_lh * 3}" fill="{theme["fg"]}"{row_attrs(stats_base_delay + 105)}>'
+        f'<tspan class="cc">. </tspan>'
         f'<tspan class="key">Lines of Code</tspan>:<tspan class="cc" id="loc_data_dots">{loc_dots}</tspan>'
         f'<tspan class="value" id="loc_data">{loc_str}</tspan> '
         f'( <tspan class="addColor" id="loc_add">{add_str}</tspan><tspan class="addColor">++</tspan>, '
         f'<tspan class="delColor" id="loc_del">{del_str}</tspan><tspan class="delColor">--</tspan> )'
+        f'</text>'
     )
 
     # Segmented top languages bar + compact legend
@@ -699,13 +724,15 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             )
             ix += iw + gap
 
+        bar_group_attr = ' class="anim-bar"' if animations_enabled else ''
+        leg_group_attr = ' class="anim-legend"' if animations_enabled else ''
         lang_xml = (
             f'<clipPath id="langBarClip"><rect x="{bar_x}" y="{bar_y}" width="{bar_w}" height="{bar_h}" rx="4"/></clipPath>\n'
-            f'<g clip-path="url(#langBarClip)">\n' + '\n'.join(rects) + '\n</g>\n'
-            + '\n'.join(legend_items) + '\n'
+            f'<g clip-path="url(#langBarClip)">\n<g{bar_group_attr}>\n' + '\n'.join(rects) + '\n</g>\n</g>\n'
+            f'<g{leg_group_attr}>\n' + '\n'.join(legend_items) + '\n</g>\n'
         )
 
-    # Bottom footer: neofetch color palette + synced timestamp
+    # Bottom footer: neofetch color palette + optional synced timestamp
     footer_xml = ''
     if show_footer:
         parts = [
@@ -715,8 +742,9 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             swatches = theme.get('palette', [])
             swatch_y = footer_div_y + 13
             for i, col in enumerate(swatches):
+                sw_anim = f' class="swatch" style="animation-delay: {520 + i * 35}ms;"' if animations_enabled else ''
                 parts.append(
-                    f'<rect x="{margin_x + i * 24}" y="{swatch_y}" width="18" height="10" rx="2.5" fill="{escape(col)}"/>'
+                    f'<rect x="{margin_x + i * 24}" y="{swatch_y}" width="18" height="10" rx="2.5" fill="{escape(col)}"{sw_anim}/>'
                 )
         if stats_cfg.get('show_synced_footer', True):
             synced_at = snapshot.get('synced_at') or datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d')
@@ -725,6 +753,30 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             )
         footer_xml = '\n'.join(parts) + '\n'
 
+    anim_css = ''
+    cursor_xml = ''
+    if animations_enabled:
+        anim_css = (
+            "@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }\n"
+            "@keyframes slideIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }\n"
+            "@keyframes cursorBlink { 0%, 49% { opacity: 1; } 50%, 100% { opacity: 0; } }\n"
+            "@keyframes windowPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.62; } }\n"
+            "@keyframes barGrow { from { transform: scaleX(0); } to { transform: scaleX(1); } }\n"
+            ".anim-ascii { animation: fadeIn 0.65s ease-out both; }\n"
+            ".accent { animation: windowPulse 4.2s ease-in-out 0.8s infinite; }\n"
+            ".row { animation: slideIn 0.42s ease-out both; }\n"
+            ".anim-bar { transform-box: fill-box; transform-origin: 0% 50%; animation: barGrow 0.85s cubic-bezier(0.22, 1, 0.36, 1) 0.52s both; }\n"
+            ".anim-legend { animation: fadeIn 0.45s ease-out 0.72s both; }\n"
+            ".swatch { animation: fadeIn 0.35s ease-out both; }\n"
+            f".cursor {{ fill: {theme['accent']}; animation: cursorBlink 1.1s steps(1) infinite; }}\n"
+            "@media (prefers-reduced-motion: reduce) {\n"
+            "  .anim-ascii, .accent, .row, .anim-bar, .anim-legend, .swatch, .cursor { animation: none !important; opacity: 1 !important; transform: none !important; }\n"
+            "}\n"
+        )
+        cursor_x = svg_width // 2 + int(round(len(window_title) * 3.85)) + 5
+        cursor_xml = f'<rect x="{cursor_x}" y="11" width="7" height="12" rx="1.5" class="cursor"/>\n'
+
+    ascii_g_attr = ' class="anim-ascii"' if animations_enabled else ''
     svg = (
         "<?xml version='1.0' encoding='UTF-8'?>\n"
         f'<svg xmlns="http://www.w3.org/2000/svg" font-family="ConsolasFallback,Consolas,monospace" width="{svg_width}px" height="{svg_height}px" font-size="15px">\n'
@@ -748,7 +800,8 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         f".muted {{fill: {theme['muted']};}}\n"
         f".footer {{font-size: 12px; fill: {theme['muted']};}}\n"
         "text, tspan {white-space: pre;}\n"
-        "</style>\n"
+        + anim_css
+        + "</style>\n"
         "<defs>\n"
         f'<clipPath id="cardClip"><rect width="{svg_width}px" height="{svg_height}px" rx="15"/></clipPath>\n'
         "</defs>\n"
@@ -760,16 +813,15 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         '<circle cx="40" cy="17" r="5.5" fill="#ffbd2e"/>\n'
         '<circle cx="58" cy="17" r="5.5" fill="#27c93f"/>\n'
         f'<text x="{svg_width // 2}" y="21" text-anchor="middle" class="titlebar">{escape(window_title)}</text>\n'
+        + cursor_xml
+        + f'<g{ascii_g_attr}>\n'
         f'<text x="{ascii_x}" y="{ascii_top}" fill="{theme["fg"]}" class="ascii">\n'
         f"{ascii_tspans}\n"
         "</text>\n"
+        "</g>\n"
         f'<line x1="{margin_x}" y1="{divider_y}" x2="{svg_width - margin_x}" y2="{divider_y}" stroke="{theme["divider"]}" stroke-width="1"/>\n'
-        f'<text x="{lx}" y="{body_top_y}" fill="{theme["fg"]}">\n'
-        + '\n'.join(left_xml)
-        + "\n</text>\n"
-        f'<text x="{rx}" y="{body_top_y}" fill="{theme["fg"]}">\n'
-        + '\n'.join(right_xml)
-        + "\n</text>\n"
+        + '\n'.join(left_xml) + "\n"
+        + '\n'.join(right_xml) + "\n"
         + lang_xml
         + footer_xml
         + "</g>\n"
