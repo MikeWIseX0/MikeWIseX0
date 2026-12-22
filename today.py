@@ -23,20 +23,11 @@ HEADERS = {}
 USER_NAME = 'MikeWIseX0'
 OWNER_ID = None
 
-# Exact border spans of the retro OS window frame inside the 164x25 ASCII art
-WINDOW_ACCENT_SPANS = {
-    2: [(60, 112)],
-    3: [(60, 112)],
-    4: [(110, 112)],
-    5: [(110, 112)],
-    6: [(110, 112)],
-    7: [(110, 112)],
-    8: [(110, 112)],
-    9: [(110, 112)],
-    10: [(110, 112)],
-    17: [(60, 103)],
-    18: [(60, 103)],
-}
+# Geometry of the crisp box-drawing retro terminal window overlaid at cols 60..111, rows 1..18
+ASCII_WIN_COL = 60
+ASCII_WIN_WIDTH = 52
+ASCII_WIN_TOP_ROW = 1
+ASCII_WIN_BOTTOM_ROW = 18
 
 
 def format_plural(unit):
@@ -535,26 +526,23 @@ def compute_line_width(left_title, left_rows, right_title, right_rows, stats_tit
     return needed
 
 
-def split_ascii_accent(ascii_lines, accent_enabled):
-    """Split ASCII art into monochrome base lines and accent-only window frame lines."""
-    if not accent_enabled:
-        return ascii_lines, []
-    base_lines = []
-    accent_lines = []
-    for row_idx, line in enumerate(ascii_lines):
-        if row_idx not in WINDOW_ACCENT_SPANS:
-            base_lines.append(line)
-            accent_lines.append('')
-            continue
-        base_chars = list(line)
-        accent_chars = [' '] * len(line)
-        for start, end in WINDOW_ACCENT_SPANS[row_idx]:
-            for col in range(start, min(end, len(line))):
-                accent_chars[col] = line[col]
-                base_chars[col] = ' '
-        base_lines.append(''.join(base_chars))
-        accent_lines.append(''.join(accent_chars).rstrip())
-    return base_lines, accent_lines
+def build_ascii_window_lines(total_rows, title='PROJECT.EXE'):
+    """Build a crisp, unbroken 4-sided box-drawing retro terminal overlay."""
+    inner_w = ASCII_WIN_WIDTH - 2
+    controls = '[-] [+] [x]'
+    clean_title = str(title).strip()[:inner_w - len(controls) - 3]
+    pad = max(1, inner_w - 1 - len(clean_title) - len(controls) - 1)
+    prefix = ' ' * ASCII_WIN_COL
+
+    rows = [''] * total_rows
+    if total_rows > ASCII_WIN_BOTTOM_ROW:
+        rows[ASCII_WIN_TOP_ROW] = prefix + '┌' + ('─' * inner_w) + '┐'
+        rows[ASCII_WIN_TOP_ROW + 1] = prefix + '│ ' + clean_title + (' ' * pad) + controls + ' │'
+        rows[ASCII_WIN_TOP_ROW + 2] = prefix + '├' + ('─' * inner_w) + '┤'
+        for r in range(ASCII_WIN_TOP_ROW + 3, ASCII_WIN_BOTTOM_ROW):
+            rows[r] = prefix + '│' + (' ' * inner_w) + '│'
+        rows[ASCII_WIN_BOTTOM_ROW] = prefix + '└' + ('─' * inner_w) + '┘'
+    return rows
 
 
 def render_svg(config, ascii_lines, mode, age_str, snapshot):
@@ -565,6 +553,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     stats_title = str(stats_cfg['title'])
     window_title = str(config.get('window_title', f"{USER_NAME.lower()}@github: ~/profile"))
     accent_enabled = bool(config.get('ascii_window_accent', True))
+    ascii_window_title = str(config.get('ascii_window_title', 'PROJECT.EXE'))
     animations_enabled = bool(config.get('animations', True))
 
     left_rows = resolve_rows(config['left_section']['rows'], age_str)
@@ -626,11 +615,11 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             f'</text>'
         )
 
-    base_ascii_lines, accent_ascii_lines = split_ascii_accent(ascii_lines, accent_enabled)
     ascii_base_tspans = '\n'.join(
         f'<tspan x="{ascii_x}" y="{ascii_top + i * ascii_lh}">{escape(line)}</tspan>'
-        for i, line in enumerate(base_ascii_lines)
+        for i, line in enumerate(ascii_lines)
     )
+    accent_ascii_lines = build_ascii_window_lines(len(ascii_lines), ascii_window_title) if accent_enabled else []
     ascii_accent_tspans = '\n'.join(
         f'<tspan x="{ascii_x}" y="{ascii_top + i * ascii_lh}">{escape(line)}</tspan>'
         for i, line in enumerate(accent_ascii_lines)
