@@ -529,7 +529,7 @@ def compute_line_width(left_title, left_rows, right_title, right_rows, stats_tit
 def build_ascii_window_lines(total_rows, title='PROJECT.EXE'):
     """Build a crisp, unbroken 4-sided box-drawing retro terminal overlay."""
     inner_w = ASCII_WIN_WIDTH - 2
-    controls = '[-] [+] [x]'
+    controls = '[-] [□] [x]'
     clean_title = str(title).strip()[:inner_w - len(controls) - 3]
     pad = max(1, inner_w - 1 - len(clean_title) - len(controls) - 1)
     prefix = ' ' * ASCII_WIN_COL
@@ -757,7 +757,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
     scanline_defs = ''
     scanline_xml = ''
     if animations_enabled:
-        scan_travel = (divider_y - titlebar_h) + 56
+        scan_travel = (svg_height - titlebar_h) + 60
         anim_css = (
             "@keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }\n"
             "@keyframes slideIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }\n"
@@ -765,10 +765,10 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             "@keyframes windowPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }\n"
             "@keyframes barGrow { from { transform: scaleX(0); } to { transform: scaleX(1); } }\n"
             "@keyframes swatchWave { 0%, 100% { opacity: 1; } 50% { opacity: 0.38; } }\n"
-            f"@keyframes scanSweep {{ 0% {{ transform: translateY(-48px); opacity: 0; }} 12% {{ opacity: 0.9; }} 85% {{ opacity: 0.9; }} 100% {{ transform: translateY({scan_travel}px); opacity: 0; }} }}\n"
+            f"@keyframes scanSweep {{ 0% {{ transform: translateY(-52px); opacity: 0; }} 8% {{ opacity: 0.9; }} 90% {{ opacity: 0.9; }} 100% {{ transform: translateY({scan_travel}px); opacity: 0; }} }}\n"
             ".anim-ascii { animation: fadeIn 0.45s ease-out both; }\n"
             ".accent-layer { animation: windowPulse 3.2s ease-in-out infinite; }\n"
-            ".scanline { animation: scanSweep 5.0s linear infinite; }\n"
+            ".scanline { animation: scanSweep 6.4s linear infinite; }\n"
             ".row { animation: slideIn 0.35s ease-out both; }\n"
             ".anim-bar { transform-box: fill-box; transform-origin: 0% 50%; animation: barGrow 0.7s cubic-bezier(0.22, 1, 0.36, 1) 0.28s both; }\n"
             ".anim-legend { animation: fadeIn 0.35s ease-out 0.42s both; }\n"
@@ -777,9 +777,9 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         )
         cursor_x = svg_width // 2 + int(round(len(window_title) * 3.85)) + 5
         cursor_xml = f'<rect x="{cursor_x}" y="11" width="7" height="12" rx="1.5" class="cursor"/>\n'
-        scan_opacity = '0.13' if mode == 'dark' else '0.10'
+        scan_opacity = '0.11' if mode == 'dark' else '0.09'
         scanline_defs = (
-            f'<clipPath id="asciiClip"><rect x="0" y="{titlebar_h}" width="{svg_width}" height="{divider_y - titlebar_h}"/></clipPath>\n'
+            f'<clipPath id="viewportClip"><rect x="0" y="{titlebar_h}" width="{svg_width}" height="{svg_height - titlebar_h}"/></clipPath>\n'
             '<linearGradient id="scanGrad" x1="0" y1="0" x2="0" y2="1">\n'
             f'  <stop offset="0%" stop-color="{theme["accent"]}" stop-opacity="0"/>\n'
             f'  <stop offset="50%" stop-color="{theme["accent"]}" stop-opacity="{scan_opacity}"/>\n'
@@ -787,8 +787,8 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             '</linearGradient>\n'
         )
         scanline_xml = (
-            '<g clip-path="url(#asciiClip)">\n'
-            f'<rect x="0" y="{titlebar_h}" width="{svg_width}" height="44" fill="url(#scanGrad)" class="scanline"/>\n'
+            '<g clip-path="url(#viewportClip)">\n'
+            f'<rect x="0" y="{titlebar_h}" width="{svg_width}" height="48" fill="url(#scanGrad)" class="scanline"/>\n'
             '</g>\n'
         )
 
@@ -801,6 +801,15 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
             f"{ascii_accent_tspans}\n"
             "</text>\n"
         )
+
+    # Windows-style terminal controls on top-right matching PROJECT.EXE (minimize, maximize, close)
+    win_ctrl_x = svg_width - 96
+    win_controls_xml = (
+        f'<text x="20" y="21" class="titlebar">&gt;_</text>\n'
+        f'<line x1="{win_ctrl_x}" y1="17" x2="{win_ctrl_x + 10}" y2="17" stroke="{theme["muted"]}" stroke-width="1.4" stroke-linecap="round"/>\n'
+        f'<rect x="{win_ctrl_x + 28}" y="12" width="9.5" height="9.5" rx="1" fill="none" stroke="{theme["muted"]}" stroke-width="1.35"/>\n'
+        f'<path d="M {win_ctrl_x + 56} 12 L {win_ctrl_x + 65.5} 21.5 M {win_ctrl_x + 65.5} 12 L {win_ctrl_x + 56} 21.5" stroke="{theme["muted"]}" stroke-width="1.4" stroke-linecap="round"/>\n'
+    )
 
     svg = (
         "<?xml version='1.0' encoding='UTF-8'?>\n"
@@ -835,12 +844,9 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         f'<rect width="{svg_width}px" height="{svg_height}px" fill="{theme["bg"]}"/>\n'
         f'<rect width="{svg_width}px" height="{titlebar_h}px" fill="{theme["titlebar_bg"]}"/>\n'
         f'<line x1="0" y1="{titlebar_h}" x2="{svg_width}" y2="{titlebar_h}" stroke="{theme["divider"]}" stroke-width="1"/>\n'
-        '<circle cx="22" cy="17" r="5.5" fill="#ff5f56"/>\n'
-        '<circle cx="40" cy="17" r="5.5" fill="#ffbd2e"/>\n'
-        '<circle cx="58" cy="17" r="5.5" fill="#27c93f"/>\n'
-        f'<text x="{svg_width // 2}" y="21" text-anchor="middle" class="titlebar">{escape(window_title)}</text>\n'
+        + win_controls_xml
+        + f'<text x="{svg_width // 2}" y="21" text-anchor="middle" class="titlebar">{escape(window_title)}</text>\n'
         + cursor_xml
-        + scanline_xml
         + f'<g{ascii_g_attr}>\n'
         f'<text x="{ascii_x}" y="{ascii_top}" fill="{theme["fg"]}" class="ascii">\n'
         f"{ascii_base_tspans}\n"
@@ -852,6 +858,7 @@ def render_svg(config, ascii_lines, mode, age_str, snapshot):
         + '\n'.join(right_xml) + "\n"
         + lang_xml
         + footer_xml
+        + scanline_xml
         + "</g>\n"
         f'<rect x="0.5" y="0.5" width="{svg_width - 1}" height="{svg_height - 1}" rx="15" fill="none" stroke="{theme["divider"]}" stroke-width="1"/>\n'
         "</svg>\n"

@@ -59,7 +59,7 @@
       { "name": "C#", "percent": 8.0, "color": "#178600" }
     ],
     "show_synced_footer": false,
-    "show_color_palette": true
+    "show_color_palette": false
   },
   "themes": {
     "dark": {
