@@ -30,7 +30,7 @@
   "repo_watcher": {
     "auto_discover_public": true,
     "show_readme_links": true,
-    "ignore_repos": [],
+    "ignore_repos": ["MaintainRedditStreak"],
     "watched_repos": [
       {
         "repo": "reddautomate",
